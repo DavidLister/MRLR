@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import argparse
 import colorsys
+import json
+import os
 import sys
 
 import pyqtgraph as pg
@@ -29,8 +31,8 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QGraphicsScene,
                                QWidget)
 
 from model import RAMP_LINEAR, RecipeGraph, Timeline
-from project import expect, sample_analog, smi_to_graph
-from smi import impure_read_cfg, impure_read_rcp
+from project import align_rows, expect, sample_analog, smi_to_graph
+from smi import impure_read_cfg, impure_read_datalog, impure_read_rcp
 
 # --------------------------------------------------------------------------- #
 # Pure view-model helpers
@@ -95,6 +97,38 @@ def normalized(values: tuple[float, ...]) -> tuple[float, ...]:
     if hi == lo:
         return tuple(0.0 for _ in values)
     return tuple((v - lo) / (hi - lo) for v in values)
+
+
+def scaled_like(values: tuple[float, ...],
+                ref: tuple[float, ...]) -> tuple[float, ...]:
+    """Scale with the reference trace's [min, max] -> [0, 1].
+
+    Overlays (real setpoint/readback) must share the expected trace's scale,
+    otherwise lag and overshoot are normalized away.
+    """
+    lo, hi = min(ref), max(ref)
+    if hi == lo:
+        return normalized(values)
+    return tuple((v - lo) / (hi - lo) for v in values)
+
+
+def overlay_series(datalog, timeline: Timeline, cmap: dict) -> dict:
+    """channel id -> {"ao"/"ai": (times, values)} from a mapped real log.
+
+    Uses align_rows (Layer + within-step row index) for the time base; values
+    are engineering units (verified scale 1.0 in channel_map.json).
+    """
+    kept, times = align_rows(datalog.layer, timeline)
+    out: dict[str, dict] = {}
+    for section, columns in (("ao", datalog.analog_out),
+                             ("ai", datalog.analog_in)):
+        for col_name, entry in cmap.get(section, {}).items():
+            col = int(col_name[2:]) - 1
+            values = tuple(columns[r][col] for r in kept)
+            # Mirror pairs are recorded as "A,B": one signal, two channels.
+            for chan_id in entry["channel"].split(","):
+                out.setdefault(chan_id, {})[section] = (times, values)
+    return out
 
 
 def step_at_time(timeline: Timeline, t: float) -> int | None:
@@ -190,11 +224,14 @@ class GraphPane(QGraphicsView):
 
 
 class Viewer(QMainWindow):
-    def __init__(self, graph: RecipeGraph, timeline: Timeline):
+    def __init__(self, graph: RecipeGraph, timeline: Timeline,
+                 overlays: dict | None = None):
         super().__init__()
         self._graph = graph
         self._timeline = timeline
+        self._overlays = overlays or {}
         self._curves = {}
+        self._overlay_items = {}
         self.setWindowTitle("MRLR recipe graph — %s" % graph.name)
 
         self._graph_pane = GraphPane(graph, timeline, self._on_graph_select)
@@ -211,6 +248,12 @@ class Viewer(QMainWindow):
                                    pen=pg.mkPen((150, 150, 150, 90),
                                                 style=Qt.DashLine))
             self._plot.addItem(line)
+            band = pg.LinearRegionItem(values=(s.t0, s.t1), movable=False,
+                                       brush=pg.mkBrush(
+                                           *label_color(s.label), 28),
+                                       pen=pg.mkPen(None))
+            band.setZValue(-20)
+            self._plot.addItem(band)
 
         self._region = pg.LinearRegionItem(movable=False,
                                            brush=pg.mkBrush(255, 200, 0, 50))
@@ -274,10 +317,27 @@ class Viewer(QMainWindow):
         color = channel_color(i, len(self._timeline.analog))
         name = tr.channel.id + (" (%s)" % tr.channel.unit
                                 if tr.channel.unit else "")
-        values = (normalized(tr.values) if self._normalize.isChecked()
-                  else tr.values)
+        norm = self._normalize.isChecked()
+        values = normalized(tr.values) if norm else tr.values
         self._curves[i] = self._plot.plot(
             tr.times, values, pen=pg.mkPen(color, width=2), name=name)
+
+        # Real-log overlays: AO (real setpoint) dashed, AI (readback) dotted,
+        # scaled with the expected trace so lag/overshoot stay visible.
+        styles = {"ao": Qt.DashLine, "ai": Qt.DotLine}
+        items = []
+        for section, (times, values) in self._overlays.get(
+                tr.channel.id, {}).items():
+            shown = scaled_like(values, tr.values) if norm else values
+            items.append(self._plot.plot(
+                times, shown,
+                pen=pg.mkPen(color, width=1, style=styles[section])))
+        if items:
+            self._overlay_items[i] = items
+
+    def _hide_overlays(self, i: int):
+        for item in self._overlay_items.pop(i, ()):
+            self._plot.removeItem(item)
 
     def _on_normalize_toggle(self, _checked: bool):
         for i in list(self._curves):
@@ -291,6 +351,7 @@ class Viewer(QMainWindow):
             legend = self._plot.plotItem.legend
             if legend is not None:
                 legend.removeItem(curve)
+        self._hide_overlays(i)
 
     def _on_channel_toggle(self, item: QListWidgetItem):
         i = item.data(Qt.UserRole)
@@ -300,6 +361,14 @@ class Viewer(QMainWindow):
             self._hide_channel(i)
 
     # ---- coupling ---------------------------------------------------------
+
+    def plot_widget(self):
+        return self._plot
+
+    def set_xrange(self, t0: float, t1: float):
+        self._plot.setXRange(t0, t1, padding=0)
+        self._plot.enableAutoRange(axis="y")
+        self._plot.setAutoVisible(y=True)
 
     def select_step(self, k: int | None):
         self._graph_pane.highlight_edge(k)
@@ -361,6 +430,10 @@ def main(argv=None) -> int:
                     help="render offscreen, save a screenshot, exit")
     ap.add_argument("--select-step", type=int, default=None,
                     help="pre-select step N (1-based), for screenshots")
+    ap.add_argument("--xrange", metavar="T0:T1",
+                    help="initial time-axis range in seconds, e.g. 500:900")
+    ap.add_argument("--plot-only", action="store_true",
+                    help="with --screenshot: grab only the plot pane")
     args = ap.parse_args(argv)
 
     app = QApplication(sys.argv[:1])
@@ -368,14 +441,27 @@ def main(argv=None) -> int:
                          name=args.rcp.rsplit("/", 1)[-1])
     timeline = expect(graph)
 
-    win = Viewer(graph, timeline)
+    overlays = None
+    if args.datalog:
+        cmap_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                 "channel_map.json")
+        with open(cmap_path, "r", encoding="utf-8") as fh:
+            cmap = json.load(fh)
+        overlays = overlay_series(impure_read_datalog(args.datalog),
+                                  timeline, cmap)
+
+    win = Viewer(graph, timeline, overlays)
     if args.select_step is not None:
         win.select_step(args.select_step - 1)
+    if args.xrange:
+        t0, t1 = (float(v) for v in args.xrange.split(":"))
+        win.set_xrange(t0, t1)
     win.show()
 
     if args.screenshot:
         app.processEvents()
-        win.grab().save(args.screenshot)
+        target = win.plot_widget() if args.plot_only else win
+        target.grab().save(args.screenshot)
         print("saved %s" % args.screenshot)
         return 0
     return app.exec()

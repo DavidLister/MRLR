@@ -150,6 +150,40 @@ def sample_analog(trace: AnalogTrace, t: float) -> float:
     return values[-1]
 
 
+def align_rows(layers: tuple[int, ...], timeline: Timeline) -> tuple[
+        tuple[int, ...], tuple[float, ...]]:
+    """Map datalog rows onto recipe time: (kept row indices, recipe times).
+
+    Real logs run at exactly the nominal pace but drop occasional rows
+    (verified: per-step row counts equal nominal durations), so recipe time
+    for a row is its step start plus its within-step row index — wall-clock
+    timestamps are NOT used. Leading rows with a stale layer from the previous
+    run are dropped, as are rows beyond a step's nominal duration.
+    """
+    kept: list[int] = []
+    times: list[float] = []
+    seen_start = False
+    step_rows = 0
+    prev_layer = None
+    for r, layer in enumerate(layers):
+        if not seen_start:
+            if layer != 1:
+                continue
+            seen_start = True
+        k = layer - 1
+        if k >= len(timeline.spans):
+            continue
+        step_rows = step_rows + 1 if layer == prev_layer else 0
+        prev_layer = layer
+        span = timeline.spans[k]
+        t = span.t0 + step_rows
+        if t >= span.t1:
+            continue
+        kept.append(r)
+        times.append(t)
+    return tuple(kept), tuple(times)
+
+
 def state_at(trace: StateTrace, t: float) -> str:
     for s in trace.spans:
         if s.t0 <= t < s.t1:
