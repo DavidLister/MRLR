@@ -48,6 +48,8 @@ Positions taken:
   comparison anchor and restart point. The reactor physically has a complete state
   at all times — partial description is hidden state. Verbosity is an authoring
   problem, solved by sugar (§8), not by the core representation.
+  Exception: nodes inside a concurrent branch assign only the branch's owned
+  channels (§5); the full-state rule holds at Fork/Join synchronization points.
 - **`Carried` values.** A channel value may be `Carried`: defined as whatever the
   value is when the node is entered at runtime. Required because a
   condition-terminated ramp (e.g. "ramp T until reflectance minimum, then switch
@@ -106,23 +108,37 @@ with loop vars substituted per iteration. `count` must be static so the unrolled
 graph is well-defined. Condition-terminated loops ("repeat until thickness X") are
 deliberately excluded in v0 — see break case 9.8.
 
-## 5. Branch/merge — dropped in v0
+## 5. Branch/merge — scoped concurrency
 
-Position: **there are no parallel branches.** The apparatus is one state vector;
-"parallel actions" on one machine are a fiction of notation. What branches were
-for is covered by:
+v0 dropped branches; critique reinstated them. Preparing a source on the vent
+line (route to vent, set flow, stabilize against flow/pressure readback) while
+another source deposits is an internally condition-gated sequence that overlaps
+the main timeline (break case 9.5). Compound termination cannot express it: the
+actions *following* each independent condition differ, so `AllOf`/`AnyOf` on one
+edge is not enough. Single edges still act on many channels; branches exist only
+for overlapping *sequences*.
 
-- *Simultaneous channel changes:* one edge acts on any number of channels.
-- *Waiting on independent conditions:* `AllOf` / `AnyOf` compound termination
-  (e.g. temperature stabilized AND pressure settled).
-- *Events during a long ramp:* split the ramp into consecutive edges at each event;
-  the ramp continues across the split via `Carried` + same ramp spec. This is what
-  unrolling a fork/join would produce anyway.
+Rules:
 
-This eliminates the causality rules (path-length matching, exclusive channel
-writes) from `Brainstorming/01` §Recipe files, which were the murkiest part of the
-model. If critique finds a physical process a single timeline + compound conditions
-cannot express, branches return — see break case 9.5.
+- **Fork/Join.** A Fork node splits into branches; its Join is a barrier — all
+  branches complete before the graph continues.
+- **Channel ownership.** Each branch declares the setpoint channels it writes
+  (actions and ramps); owned sets of concurrent branches are disjoint.
+  Termination conditions may *read* any channel — reads don't conflict
+  physically.
+- **Hold at completion.** A branch that finishes early holds its owned channels
+  at their branch-exit values until the Join. This removes any path-length
+  matching rule: branch durations are unconstrained.
+- **Branch nodes are partial.** Nodes inside a branch assign only the branch's
+  owned channels. §2's full-state rule applies at synchronization points: a
+  Fork projects the state vector onto disjoint sub-vectors, the Join
+  reassembles a full state.
+- **Nesting.** Forks may nest; ownership disjointness applies within each
+  scope.
+
+Timeout dispositions (§3) interact with concurrency: if one branch Holds, the
+siblings are still running — whether Hold is per-subsystem or whole-apparatus
+is open (§10).
 
 ## 6. Nominal steps and layers
 
@@ -166,11 +182,11 @@ Core structures (each a future spec or section):
 | Structure         | Content                                                        |
 |-------------------|----------------------------------------------------------------|
 | RecipeGraph       | §2–§6 as authored (loops, sugar intact)                        |
-| CanonicalTimeline | unrolled, desugared, totally ordered edge sequence             |
+| CanonicalGraph    | unrolled, desugared DAG; partial order with Fork/Join intact   |
 | ToolModel         | §7 implementor + static tool facts (τ delays, channel dynamics)|
 | ExpectedTimeline  | piecewise S(t), expected R(t), expected step durations         |
 | RunLog            | sampled R(t) (and S(t) if logged) at nominal fixed interval    |
-| AlignedRun        | RunLog samples ↦ CanonicalTimeline edges/steps + residuals     |
+| AlignedRun        | RunLog samples ↦ CanonicalGraph edges/steps + residuals        |
 | ReflectanceSet    | raw in-situ optical data (representation deferred)             |
 | GrowthRecord      | g(t) and derived features per nominal step                     |
 | ZStack            | ordered layers with signed thicknesses                         |
@@ -178,12 +194,16 @@ Core structures (each a future spec or section):
 Fundamental operations are pure projections:
 
 ```
-compile : RecipeGraph                  -> CanonicalTimeline
-expect  : CanonicalTimeline, ToolModel -> ExpectedTimeline
-align   : RunLog, CanonicalTimeline    -> AlignedRun          # use case 1: validation = align residuals
-extract : ReflectanceSet, AlignedRun   -> GrowthRecord        # use case 2, 3
-stack   : AlignedRun, GrowthRecord     -> ZStack              # use case 8 transferability target
+compile : RecipeGraph                -> CanonicalGraph
+expect  : CanonicalGraph, ToolModel  -> ExpectedTimeline
+align   : RunLog, CanonicalGraph     -> AlignedRun          # use case 1: validation = align residuals
+extract : ReflectanceSet, AlignedRun -> GrowthRecord        # use case 2, 3
+stack   : AlignedRun, GrowthRecord   -> ZStack              # use case 8 transferability target
 ```
+
+A recipe is a **partial order** on state changes; a total order in wall-clock
+time exists only after the physics supplies durations — estimated (`expect`) or
+realized (`align`). Only there do concurrent branches interleave.
 
 I/O (vendor file parsing → RecipeGraph/RunLog/ReflectanceSet) lives in impure
 boundary modules per CLAUDE.md. Authoring sugar (defaults, ramp overlays,
@@ -204,10 +224,14 @@ Cases chosen to break the model above. Each names what it stresses.
 4. **Operator hold / manual intervention mid-run.** The log contains segments no
    recipe edge predicts. `align` must tolerate unmodeled intervals rather than
    force-fitting them.
-5. **Genuinely parallel conditional sequences.** Two multi-step sequences, each
-   internally condition-gated, that must overlap in time. Single timeline +
-   `AllOf` may not express this — the strongest candidate to resurrect branches
-   (§5).
+5. **Genuinely parallel conditional sequences.** *Confirmed by critique
+   (2026-07-16)*: vent-line source preparation — route source to vent, set MFC,
+   stabilize on flow/pressure readback — overlaps a deposition step or smooth
+   ramp; the run/vent switch at the interface must see a settled source. This
+   forced §5's fork/join back in. Remaining stress: the Join encodes "prep done
+   before switch," so a slow prep branch stalls the switch at the barrier — is
+   stalling ever the wrong physical behavior (e.g. main branch mid-ramp when
+   the barrier hits), and what does a per-branch Hold do to siblings (§10)?
 6. **Run/vent transport delay.** Valve setpoint changes at t; composition at the
    wafer changes at t+τ. Validation must not flag the delay as error, and growth
    attribution near interfaces (QWs!) is off by τ if ignored.
@@ -236,3 +260,10 @@ Cases chosen to break the model above. Each names what it stresses.
   `ToolDefault` + tool model enough?
 - Where does wafer/carrier identity live? A run is one timeline but many wafers;
   ZStack is per wafer (or per position, given uniformity).
+- Timeout disposition under concurrency: if one branch's timeout says Hold, what
+  do sibling branches do? Physically a "hold" usually means the whole apparatus
+  goes to a safe state, which suggests Hold/Abort escalate to the run, not the
+  branch — but a per-branch Proceed stays local.
+- Can a branch's condition read a channel a sibling is actively writing?
+  Physically harmless (reads are sensors), but it couples branch durations —
+  does `expect` need to model that coupling?
