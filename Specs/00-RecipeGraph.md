@@ -4,23 +4,25 @@ Formalizes the recipe representation from `Brainstorming/01-InternalRepresentati
 Status: strawman for critique. Positions taken deliberately strongly; see §9 for
 cases designed to break them and §10 for open questions.
 
+Validation status (2026-07-17, SMI prototype — `Prototypes/GraphView/NOTES.md`):
+empirically validated on real data: linear chains, T1 edges, left-limit node
+semantics, full-state nodes, `expect`, alignment by graph position. Untested:
+concurrency (§5), `Carried` values, conditional terminations/timeouts, loops.
+
 ## 1. Channels and apparatus state
 
-A **Channel** is one controllable or measurable quantity of the tool.
+A **Channel** is a reference to a command endpoint of a Device in the tool's
+SystemDefinition (`Specs/01-SystemDefinition.md`), which carries the unit
+(with provenance: inferred vs confirmed), quantity, domain, and any discrete
+state enum. The recipe is pure command intent: it references only setpoint
+endpoints. Readbacks exist only in run data, bound to measure endpoints
+through the SystemDefinition's relations (`readback_of`, `mirror_of`,
+`derived`) — recipe and run data join through the SystemDefinition, never
+directly.
 
-```
-Channel:
-  id:            string            # stable, tool-scoped, e.g. "mfc.tmga.run"
-  kind:          MFC | PC | Valve | Heater | Rotation | Sensor
-  unit:          Unit              # explicit, always; e.g. sccm, Torr, degC, rpm, bool
-  domain:        Interval | DiscreteSet
-  has_setpoint:  bool
-  has_readback:  bool
-```
-
-The apparatus state at any instant is two vectors over the channel set:
-**S(t)** (setpoints, over channels with `has_setpoint`) and **R(t)** (readbacks,
-over channels with `has_readback`). They are asymmetric:
+The apparatus state at any instant is two vectors: **S(t)** (setpoints, over
+the recipe's channels) and **R(t)** (readbacks, over the tool's measure
+endpoints). They are asymmetric:
 
 - R lags S. Thermal mass gives heaters seconds-to-minutes of lag; MFCs settle in
   ~1 s; pressure loops are in between. R never equals S during a transient.
@@ -67,20 +69,29 @@ An **Edge** is the transition between two nodes.
 
 ```
 Edge:
-  from, to:     node_id
-  actions:      [(channel_id, value)]        # discrete changes applied at edge start
-  ramps:        {channel_id: Step | Linear(rate: unit/s) | ToolDefault}
-  terminate:    Condition
-  timeout:      (duration, Abort | Hold | Proceed)   # mandatory for T2–T4
+  from, to:   node_id
+  profiles:   {channel_id: TransitionProfile}
+  terminate:  Condition
+  timeout:    (duration, Abort | Hold | Proceed)   # mandatory for T2–T4
 ```
 
-- **Actions** are near-instantaneous discrete changes (valve switches). Note the
-  physics: the setpoint changes instantly, the gas composition at the wafer changes
-  after a transport delay τ (seconds, geometry- and flow-dependent). τ belongs to
-  the tool model, not the recipe.
-- **Ramps** interpolate S per channel between `from` and `to` values. `Linear` is
-  in setpoint units per second. R follows S through the tool dynamics; the recipe
-  never specifies R trajectories.
+- **Discrete changes are the diff** between the endpoint node states, applied
+  at edge start — there is no separate actions list (one source of truth;
+  validated against SMI, where an explicit list was pure redundancy). The
+  physics still holds: a valve setpoint changes instantly, the gas composition
+  at the wafer changes after a transport delay τ (seconds, geometry- and
+  flow-dependent); τ belongs to the SystemDefinition's plumbing paths, not the
+  recipe.
+- **TransitionProfile** is a parameterized function family: the setpoint
+  trajectory s(t) from the entry value to the target over the edge. Defined
+  now: `Step` (jump at edge start, hold) and `Linear(rate: unit/s)`. The
+  family is open by construction — `SCurve(rate, accel)` (acceleration-limited
+  moves to suppress transients, as in motor control) and `ToolNative(params)`
+  are anticipated extensions, not structural changes. R follows S through the
+  tool dynamics; the recipe never specifies R trajectories.
+- **The graph is continuous-time.** Vendor discrete-time conventions (e.g.
+  SMI's ramp-reaches-target-on-the-last-second sampling) belong to parsers and
+  the tool's clock model (Spec 01 §3), never to the graph semantics.
 - **Termination** taxonomy:
   - **T1 Duration** — fixed Δt.
   - **T2 Readback predicate** — e.g. T_pyro ≥ 1000 degC; typically the target
@@ -123,7 +134,8 @@ Rules:
 - **Fork/Join.** A Fork node splits into branches; its Join is a barrier — all
   branches complete before the graph continues.
 - **Channel ownership.** Each branch declares the setpoint channels it writes
-  (actions and ramps); owned sets of concurrent branches are disjoint.
+  (discrete changes and profiles); owned sets of concurrent branches are
+  disjoint.
   Termination conditions may *read* any channel — reads don't conflict
   physically.
 - **Hold at completion.** A branch that finishes early holds its owned channels
@@ -172,8 +184,10 @@ estimate(edge, entry_state) -> (duration: Distribution, trajectories: {channel_i
 ```
 
 Implementations range from "median of historical runs" to fitted dynamics models.
-How the model is built from logs is a separate spec. The graph is valid without
-any model; estimates only add expected timing.
+The models themselves live in the SystemDefinition (Spec 01 §4, deferred) —
+attached to devices and plumbing paths, and necessarily dependent on system
+state beyond the target channel alone. The graph is valid without any model;
+estimates only add expected timing.
 
 ## 8. Data structures and projections
 
@@ -183,23 +197,43 @@ Core structures (each a future spec or section):
 |-------------------|----------------------------------------------------------------|
 | RecipeGraph       | §2–§6 as authored (loops, sugar intact)                        |
 | CanonicalGraph    | unrolled, desugared DAG; partial order with Fork/Join intact   |
-| ToolModel         | §7 implementor + static tool facts (τ delays, channel dynamics)|
+| SystemDefinition  | Spec 01: devices, relations, log bindings, clock model, dynamics |
 | ExpectedTimeline  | piecewise S(t), expected R(t), expected step durations         |
-| RunLog            | sampled R(t) (and S(t) if logged) at nominal fixed interval    |
-| AlignedRun        | RunLog samples ↦ CanonicalGraph edges/steps + residuals        |
+| RunLog            | faithful-to-source ordered samples (see below)                 |
+| RealizedRecipe    | CanonicalGraph topology + realized durations/trajectories/residuals |
 | ReflectanceSet    | raw in-situ optical data (representation deferred)             |
 | GrowthRecord      | g(t) and derived features per nominal step                     |
 | ZStack            | ordered layers with signed thicknesses                         |
 
+**RunLog** records what the file says, nothing more: ordered samples of R(t)
+(and S(t) where the tool logs command echoes), raw column keys, timestamps as
+recorded. Sample index is the ground truth (monotone, complete); timestamps
+are *evidence*, interpreted through the tool's clock model (Spec 01 §3 — SMI:
+~1.03 s true cycle quantized to 1 s stamps, so wall clock drifts ~3% from
+recipe time). Input formats cannot be changed; nothing here is required of
+them.
+
 Fundamental operations are pure projections:
 
 ```
-compile : RecipeGraph                -> CanonicalGraph
-expect  : CanonicalGraph, ToolModel  -> ExpectedTimeline
-align   : RunLog, CanonicalGraph     -> AlignedRun          # use case 1: validation = align residuals
-extract : ReflectanceSet, AlignedRun -> GrowthRecord        # use case 2, 3
-stack   : AlignedRun, GrowthRecord   -> ZStack              # use case 8 transferability target
+compile : RecipeGraph                             -> CanonicalGraph
+expect  : CanonicalGraph, SystemDefinition        -> ExpectedTimeline
+align   : RunLog, CanonicalGraph, SystemDefinition -> RealizedRecipe   # use case 1: validation = residuals
+extract : ReflectanceSet, RealizedRecipe          -> GrowthRecord      # use cases 2, 3
+stack   : RealizedRecipe, GrowthRecord            -> ZStack            # use case 8 transferability target
 ```
+
+**`align` is an inference**, not a lookup: it infers the monotone map from
+samples to graph position from whatever evidence the log offers, in
+decreasing strength: (1) an explicit position channel (SMI's `Layer`),
+(2) logged setpoint trajectories matched against commanded transitions —
+discrete switches are sharp anchors, (3) readbacks through the dynamics
+model, (4) wall clock as weakest prior. Its output is the **RealizedRecipe**:
+the nominal graph's topology with realized durations, per-channel realized
+trajectories, residuals against expectation, and alignment confidence. The
+nominal/real distinction is first-class: nominal recipe (commanded intent) and
+realized recipe (what the tool did) share structure and are compared
+edge-by-edge.
 
 A recipe is a **partial order** on state changes; a total order in wall-clock
 time exists only after the physics supplies durations — estimated (`expect`) or
@@ -223,7 +257,9 @@ Cases chosen to break the model above. Each names what it stresses.
    the log afterward?
 4. **Operator hold / manual intervention mid-run.** The log contains segments no
    recipe edge predicts. `align` must tolerate unmodeled intervals rather than
-   force-fitting them.
+   force-fitting them. Distinct from logger clock drift (SMI: timestamps drift
+   ~3% from sample index with no physical hold at all) — a hold is real tool
+   behavior; drift is measurement artifact. The clock model separates them.
 5. **Genuinely parallel conditional sequences.** *Confirmed by critique
    (2026-07-16)*: vent-line source preparation — route source to vent, set MFC,
    stabilize on flow/pressure readback — overlaps a deposition step or smooth
@@ -249,15 +285,21 @@ Cases chosen to break the model above. Each names what it stresses.
 11. **One label, two physics regimes.** "HT GaN" spans 3D recovery then 2D
     steady growth — one nominal step, two growth modes. Nominal steps are not
     homogeneous in physics; anything averaging per-step must know this.
+12. **Logs without a position channel.** Some tools log no step counter — the
+    only position evidence is user comments, or nothing. `align` must reach
+    tier 2 (setpoint trajectory matching) or lower and still produce a
+    RealizedRecipe with honest confidence. The SMI case (tier 1 available) has
+    not exercised this path.
 
 ## 10. Open questions
 
-- Quantity representation before the unit spec exists: (value, unit) pairs assumed;
-  canonical unit system deferred (per CLAUDE.md).
+- Quantity representation before the unit spec exists: (value, unit) pairs
+  assumed; canonical unit system still deferred. Interim: units carry a
+  provenance flag in the SystemDefinition (inferred units are untrusted — the
+  SMI "TEMP (C)" channels peaking at ~600 during nominally ~1000 °C growth are
+  the standing example).
 - Should `achieved` predicates be required for any node targeted by a T2 edge, or
   can T2 conditions be free-standing?
-- Ramp shapes beyond Linear (tool-native S-curves, PID-internal profiles): is
-  `ToolDefault` + tool model enough?
 - Where does wafer/carrier identity live? A run is one timeline but many wafers;
   ZStack is per wafer (or per position, given uniformity).
 - Timeout disposition under concurrency: if one branch's timeout says Hold, what
