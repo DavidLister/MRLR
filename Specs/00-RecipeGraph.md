@@ -9,7 +9,27 @@ empirically validated on real data: linear chains, T1 edges, left-limit node
 semantics, full-state nodes, `expect`, alignment by graph position. Untested:
 concurrency (§5), `Carried` values, conditional terminations/timeouts, loops.
 2026-11-24: time base fixed to physical seconds (§3); initial node = idle
-state (§2); break cases 13–15 added.
+state (§2); break cases 13–15 added. 2026-11-25: scope fixed (§0); target
+layers (§6); structures grouped by kind, results as attachments (§8).
+
+## 0. Scope
+
+MRLR specifies three kinds of data and how they join:
+
+- **Intent**: the recipe graph (§2–§6), including target layers.
+- **Raw run data**: tool logs, in-situ reflectance and other sensor streams,
+  converted faithfully from their source files.
+- **Analysis results**: growth rates, measured thicknesses, any derived
+  quantity. Produced outside MRLR, attached to a run.
+
+The join frame is the RealizedRecipe (§8): physical time and graph position
+for time series; nominal steps and layers for per-step and per-layer results.
+In scope: the structures, the reference projections that define what a
+recipe means (`compile`, `expect`, `align`), and converters from vendor
+formats. Out of scope: analysis algorithms (growth-rate fitting, thickness
+inference, tool-response models, experiment design); MRLR fixes only their
+input and output structures. Reflectance is in scope only as raw data
+(ReflectanceSet) and as the feature vocabulary T3 terminations reference.
 
 ## 1. Channels and apparatus state
 
@@ -110,8 +130,8 @@ Edge:
   - **T2 Readback predicate** — e.g. T_pyro ≥ 1000 degC; typically the target
     node's `achieved` predicates.
   - **T3 In-situ signal feature** — e.g. Nth reflectance extremum, slope change.
-    Reserved in the taxonomy; feature definitions deferred with the reflectance
-    representation.
+    Reserved in the taxonomy; the feature vocabulary is in scope (§0), its
+    definitions deferred with the reflectance representation.
   - **T4 External** — operator or host-system release.
   - **Compound** — `AllOf([...])` / `AnyOf([...])` over the above.
 - **Timeout is mandatory** for T2–T4: any condition can fail to trigger (drifted
@@ -176,16 +196,30 @@ is open (§10).
 Layer:
   id:            string
   contributions: [(nominal_step, sign)]   # sign ∈ {+1, −1}
+  target:        LayerTarget | None       # intent, authored with the recipe
+
+LayerTarget:
+  thickness:     nm                       # net, after all signed contributions
+  material:      string                   # e.g. "GaN"; representation open (§10)
 ```
 
 A step may add material to a layer or remove it from an *earlier* layer: the
 anneal step etches the LT GaN layer deposited by the previous step. Layer
 thickness is the signed sum of its contributions' thicknesses.
 
+- **Targets are intent.** The recipe still commands durations, not
+  thicknesses; the two are linked by growth rate, which comes from a tool
+  model (§7) or past runs, not from the recipe. A recipe whose durations and
+  targets disagree under the current growth-rate estimate is flagged, not
+  corrected. Measured thicknesses are analysis results attached to a run
+  (§8), never written back into the recipe.
 - **Z-stack**: layers ordered by final position. Z(t) per wafer point is
   ∫ g(t′) dt′ with g the (signed) growth rate; etch-back makes Z(t) non-monotonic,
   so the Z-stack is the *final* projection — intermediate profiles (roughening,
   recovery) are properties of the timeline, not the stack.
+- **Target vs measured Z-stack.** The target Z-stack (from LayerTargets) is
+  part of the recipe and is what transfers between tools (use case 8). The
+  measured Z-stack is a result of one run.
 
 ## 7. Tool-response model — interface only
 
@@ -204,19 +238,35 @@ estimates only add expected timing.
 
 ## 8. Data structures and projections
 
-Core structures (each a future spec or section):
+Core structures (each a future spec or section), grouped by kind (§0):
 
-| Structure         | Content                                                        |
-|-------------------|----------------------------------------------------------------|
-| RecipeGraph       | §2–§6 as authored (loops, sugar intact)                        |
-| CanonicalGraph    | unrolled, desugared DAG; partial order with Fork/Join intact   |
-| SystemDefinition  | Spec 01: devices, relations, log bindings, clock model, dynamics |
-| ExpectedTimeline  | piecewise S(t), expected R(t), expected step durations         |
-| RunLog            | faithful-to-source ordered samples (see below)                 |
-| RealizedRecipe    | CanonicalGraph topology + realized durations/trajectories/residuals |
-| ReflectanceSet    | raw in-situ optical data (representation deferred)             |
-| GrowthRecord      | g(t) and derived features per nominal step                     |
-| ZStack            | ordered layers with signed thicknesses                         |
+| Kind      | Structure         | Content                                                        |
+|-----------|-------------------|----------------------------------------------------------------|
+| Intent    | RecipeGraph       | §2–§6 as authored (loops, sugar intact, target layers)         |
+| Intent    | CanonicalGraph    | unrolled, desugared DAG; partial order with Fork/Join intact   |
+| Tool      | SystemDefinition  | Spec 01: devices, relations, log bindings, clock model, dynamics |
+| Intent    | ExpectedTimeline  | piecewise S(t), expected R(t), expected step durations         |
+| Raw       | RunLog            | faithful-to-source ordered samples (see below)                 |
+| Raw       | ReflectanceSet    | raw in-situ optical data (representation deferred)             |
+| Join      | RealizedRecipe    | CanonicalGraph topology + realized durations/trajectories/residuals |
+| Result    | Attachment        | a result keyed to a run (see below)                            |
+| Result    | GrowthRecord      | g(t) and derived features per nominal step (an Attachment)     |
+| Result    | ZStack (measured) | ordered layers with signed thicknesses (an Attachment)         |
+
+**Attachment** carries any analysis result into the join frame:
+
+```
+Attachment:
+  run:        RealizedRecipe id
+  key:        Interval(t0: s, t1: s) | Step(nominal_step) | Layer(layer_id)
+  quantity:   name, unit
+  value:      Value | samples over the interval
+  provenance: producer, producer version, inputs (data ids)
+```
+
+Raw streams other than the tool log (reflectance, pyrometry, external
+sensors) enter as their own Raw structures, each with a clock binding
+(Spec 01 §3) so `align` can place them on the run's time axis.
 
 **RunLog** records what the file says, nothing more: ordered samples of R(t)
 (and S(t) where the tool logs command echoes), raw column keys, timestamps as
@@ -232,9 +282,13 @@ Fundamental operations are pure projections:
 compile : RecipeGraph                             -> CanonicalGraph
 expect  : CanonicalGraph, SystemDefinition        -> ExpectedTimeline
 align   : RunLog, CanonicalGraph, SystemDefinition -> RealizedRecipe   # use case 1: validation = residuals
-extract : ReflectanceSet, RealizedRecipe          -> GrowthRecord      # use cases 2, 3
-stack   : RealizedRecipe, GrowthRecord            -> ZStack            # use case 8 transferability target
+extract : ReflectanceSet, RealizedRecipe          -> GrowthRecord      # use cases 2, 3   (external)
+stack   : RealizedRecipe, GrowthRecord            -> ZStack            # use case 8       (external)
 ```
+
+`compile`, `expect` and `align` are the reference semantics and are
+specified here. `extract` and `stack` are analysis: MRLR fixes their
+signatures and output structures; implementations live outside (§0).
 
 **`align` is an inference**, not a lookup: it infers the monotone map from
 samples to graph position from whatever evidence the log offers, in
@@ -339,6 +393,12 @@ Cases chosen to break the model above. Each names what it stresses.
   do sibling branches do? Physically a "hold" usually means the whole apparatus
   goes to a safe state, which suggests Hold/Abort escalate to the run, not the
   branch — but a per-branch Proceed stays local.
+- LayerTarget `material`: free string, or a structured composition
+  (e.g. In fraction x in InₓGa₁₋ₓN, doping in cm⁻³)? Transfer between tools
+  needs the structured form; it is also where target and measured
+  composition get compared.
+- Attachment keys: are Interval/Step/Layer enough, or do results also need
+  wafer/position keys (see wafer identity above)?
 - Can a branch's condition read a channel a sibling is actively writing?
   Physically harmless (reads are sensors), but it couples branch durations —
   does `expect` need to model that coupling?

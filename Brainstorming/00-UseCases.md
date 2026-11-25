@@ -9,3 +9,6 @@
 7. Extract data on reagent usage to predict maintenance cycles.
 8. Create an abstract process description based on the Z-stack that could be transferred between different machines (from different companies).
 9. A way to extract data to support research or deeper analysis. Eg determining the partial pressures or estimating the chemical potentials during a certain type of deposition across many experiments. 
+
+Scope (2026-11-25): MRLR provides the structures and joins all of these use;
+the analysis in 2, 3, 5, 6, 7 and 9 lives in other tools (Spec 00 §0).

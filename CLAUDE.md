@@ -8,7 +8,9 @@ Current thinking lives in `Brainstorming/` — read it before design work.
 ## Public repository
 
 This repo is public. Its scope is an open specification for MOCVD recipes
-plus small conversion tools — not more. Never commit real recipes, tool
+plus small conversion tools — not more. The spec covers recipe intent, raw
+run data (logs, reflectance), and the structures analysis results attach to
+(Spec 00 §0); analysis algorithms live elsewhere. Never commit real recipes, tool
 configuration files, run logs or other lab data, or details of private
 projects (lab infrastructure, control/monitoring software). Real data stays
 in gitignored local directories; tests use synthetic fixtures.
