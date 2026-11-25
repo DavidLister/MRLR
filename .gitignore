@@ -216,3 +216,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Real lab data: never committed (public repo; see CLAUDE.md)
+/local/

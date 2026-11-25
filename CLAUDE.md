@@ -5,6 +5,14 @@ common representation. Time is the fundamental axis of growth; Z is the
 fundamental axis of the final stack; relating the two is the core problem.
 Current thinking lives in `Brainstorming/` — read it before design work.
 
+## Public repository
+
+This repo is public. Its scope is an open specification for MOCVD recipes
+plus small conversion tools — not more. Never commit real recipes, tool
+configuration files, run logs or other lab data, or details of private
+projects (lab infrastructure, control/monitoring software). Real data stays
+in gitignored local directories; tests use synthetic fixtures.
+
 ## Physics first
 
 The data describes a physical process (gas flows, pressures, temperatures,

@@ -32,15 +32,16 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QGraphicsScene,
 
 from model import RAMP_LINEAR, RecipeGraph, Timeline
 from project import align_rows, expect, sample_analog, smi_to_graph
-from smi import impure_read_cfg, impure_read_datalog, impure_read_rcp
+from smi import (SMI_TICK_S, impure_read_cfg, impure_read_datalog,
+                 impure_read_rcp)
 
 # --------------------------------------------------------------------------- #
 # Pure view-model helpers
 # --------------------------------------------------------------------------- #
 
-# Channels checked by default when they vary (physically central quantities).
-PREFERRED = ("TEMP_INNER", "TEMP_SHAFT", "CHAM_PRESS", "ROTATE",
-             "NH3_MFC", "TMGa_MFC", "TMAL_MFC", "TMIn_MFC")
+# Device kinds checked by default when they vary: temperature, pressure and
+# rotation set the growth regime; flows are many, so they start unchecked.
+PREFERRED_KINDS = ("TEMP", "PC", "PRESS", "Press", "ROT")
 
 
 def varying_channels(timeline: Timeline) -> tuple[int, ...]:
@@ -52,7 +53,7 @@ def varying_channels(timeline: Timeline) -> tuple[int, ...]:
 def default_checked(timeline: Timeline) -> tuple[int, ...]:
     varying = set(varying_channels(timeline))
     return tuple(i for i, tr in enumerate(timeline.analog)
-                 if i in varying and tr.channel.id in PREFERRED)
+                 if i in varying and tr.channel.kind in PREFERRED_KINDS)
 
 
 def label_color(label: str) -> tuple[int, int, int]:
@@ -116,9 +117,9 @@ def overlay_series(datalog, timeline: Timeline, cmap: dict) -> dict:
     """channel id -> {"ao"/"ai": (times, values)} from a mapped real log.
 
     Uses align_rows (Layer + within-step row index) for the time base; values
-    are engineering units (verified scale 1.0 in channel_map.json).
+    are engineering units (scale 1.0 for this tool's command echoes).
     """
-    kept, times = align_rows(datalog.layer, timeline)
+    kept, times = align_rows(datalog.layer, timeline, SMI_TICK_S)
     out: dict[str, dict] = {}
     for section, columns in (("ao", datalog.analog_out),
                              ("ai", datalog.analog_in)):
@@ -426,6 +427,12 @@ def main(argv=None) -> int:
     ap.add_argument("cfg")
     ap.add_argument("rcp")
     ap.add_argument("datalog", nargs="?")
+    ap.add_argument("--channel-map", metavar="JSON",
+                    default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "..", "..", "local", "channel_map.json"),
+                    help="datalog column <-> channel map for overlays "
+                         "(tool-specific; kept out of the repo, default "
+                         "local/channel_map.json)")
     ap.add_argument("--screenshot", metavar="PNG",
                     help="render offscreen, save a screenshot, exit")
     ap.add_argument("--select-step", type=int, default=None,
@@ -438,14 +445,12 @@ def main(argv=None) -> int:
 
     app = QApplication(sys.argv[:1])
     graph = smi_to_graph(impure_read_rcp(args.rcp), impure_read_cfg(args.cfg),
-                         name=args.rcp.rsplit("/", 1)[-1])
+                         name=args.rcp.rsplit("/", 1)[-1], tick_s=SMI_TICK_S)
     timeline = expect(graph)
 
     overlays = None
     if args.datalog:
-        cmap_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                 "channel_map.json")
-        with open(cmap_path, "r", encoding="utf-8") as fh:
+        with open(args.channel_map, "r", encoding="utf-8") as fh:
             cmap = json.load(fh)
         overlays = overlay_series(impure_read_datalog(args.datalog),
                                   timeline, cmap)

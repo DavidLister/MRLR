@@ -201,13 +201,19 @@ def _clock(seconds):
     return "%d:%02d:%02d" % (h, m, s)
 
 
-def _position_series(setpoints_raw, ramp_flags, durations, per_step):
-    """Per-sample engineering values for one channel across the whole timeline."""
+def _position_series(setpoints_raw, ramp_flags, durations, per_step, idle=0.0):
+    """Per-sample engineering values for one channel across the whole timeline.
+
+    A ramp on step 0 ramps from ``idle`` (the value the channel sits at before
+    the run) to the step-0 target -- the machine does this at run start.  The
+    CFG doesn't carry idle values, so we assume 0 here; that is exact for the
+    temperature channels (idle 0), which are the ones that ramp at start.
+    """
     out = []
-    prev_end = setpoints_raw[0] / SCALE_FACTOR
+    prev_end = idle
     for i, dur in enumerate(durations):
         target = setpoints_raw[i] / SCALE_FACTOR
-        ramping = ramp_flags[i] == 1 and i > 0
+        ramping = ramp_flags[i] == 1
         if per_step:
             out.append(round(target, 3))
         else:

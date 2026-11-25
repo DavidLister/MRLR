@@ -38,28 +38,36 @@ Facts about how endpoints relate physically. Each carries its evidence
 (configured, or discovered with correlation/scale stats).
 
 - `readback_of(measure, command)` — the measure tracks the command through the
-  device's dynamics. Not all commands have one (SMI: no readback found for the
-  carrier-gas MFCs or rotation in the logged AI set).
+  device's dynamics. Not all commands have one (SMI: some MFCs and the
+  rotation have no readback in the logged analog inputs).
 - `mirror_of(command, command)` — one logical setpoint drives multiple
-  physical branches (SMI: GRPV/GRPIII run PCs and inner/outer pairs are
-  byte-identical in the logs).
+  physical branches (SMI: several pressure-controller and MFC pairs carry
+  byte-identical setpoints in the logs).
 - `derived(measure, command, relation)` — a different physical quantity on the
-  same loop (SMI: AI29 tracks PORT_PURGE's AO53 at scale ≈ 0.6 — flow vs
-  pressure on one line).
+  same loop (SMI: a purge line's measured input tracks its flow setpoint at
+  a fixed scale — flow vs pressure on one line).
 - Plumbing paths: source → manifold → chamber routes; transport delay τ and
   shared-line coupling are path properties, not device properties.
 
 ## 3. Log bindings
 
 Per log format, the mapping raw column ↔ endpoint (+ scale), with evidence.
-`Prototypes/GraphView/channel_map.json` is the first instance (SMI: AO = command
-echoes in engineering units, AI = measures, DO = valve states; corr ≥ 0.9998
-across three runs for all varying AO matches).
+For SMI the mapping was discovered by correlating logged columns against the
+projected recipe (analog outputs = command echoes in engineering units,
+analog inputs = measures, digital outputs = valve states; corr ≥ 0.9998
+across three runs for all varying outputs). A tool's bindings are its own
+configuration and are not published with this spec.
 
 A tool's **clock model** also lives here: how log timestamps relate to true
-sample time (SMI: nominal 1 Hz command loop with ~3% cycle overhead,
-timestamps quantized to 1 s — sample index is ground truth, timestamps are
-evidence).
+sample time, and how the tool's recipe time unit relates to physical
+seconds. SMI: the controller counts recipe time in ticks it calls seconds;
+one tick is 1.0295 s (measured 2026-11 on two independent clocks; long steps
+1.029–1.031 s), and the log writes one row per tick with timestamps quantized
+to 1 s. Sample index is ground truth, timestamps are evidence, and recipe
+durations are converted ticks × tick length at import (Spec 00 §3).
+
+Open: is the tick length constant per tool, or does it vary with controller
+load (number of active channels, logging) and need a per-run fit?
 
 ## 4. Dynamics — deferred
 

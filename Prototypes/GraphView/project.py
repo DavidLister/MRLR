@@ -3,12 +3,20 @@
 Physics of the SMI step model (validated against real datalogs by the
 reference simulator): at step start, discrete states switch and non-ramping
 analog channels jump to their target; a ramping channel moves linearly from
-its previous end value, reaching the target on the step's last second. In
-graph terms: node_k is the state on arrival (left limit), edge_k applies the
-discrete/step changes at its start and ramps across its duration.
+its previous end value, reaching the target at the step's end. A ramp on
+step 0 starts from the channel's idle value (the value before the run). In
+graph terms: node_0 is the idle state, node_k (k >= 1) the state on arrival
+at step k (left limit); edge_k applies the discrete/step changes at its start
+and ramps across its duration.
+
+All graph and timeline times are physical seconds (Spec 00 §3). SMI recipe
+durations are tool ticks; ``tick_s`` (SystemDefinition clock model, Spec 01
+§3; SMI: smi.SMI_TICK_S) converts them.
 """
 
 from __future__ import annotations
+
+from collections.abc import Mapping
 
 from model import (RAMP_LINEAR, RAMP_STEP, AnalogTrace, Channel, Edge, Node,
                    RecipeGraph, StateSpan, StateTrace, StepSpan, Timeline)
@@ -16,13 +24,23 @@ from smi import LABEL_CHANNEL, SCALE_FACTOR, SmiChannelDef, SmiRecipe
 
 
 def smi_to_graph(recipe: SmiRecipe, defs: tuple[SmiChannelDef, ...],
-                 name: str) -> RecipeGraph:
+                 name: str, tick_s: float,
+                 idle: Mapping[str, float] | None = None) -> RecipeGraph:
     """Project an SMI step-list recipe onto the Spec-00 graph.
 
     n steps -> n+1 nodes and n edges. The LABEL pseudo-channel becomes node
     labels (nominal steps), not a graph channel. Raw setpoints become
-    engineering units here (raw / SCALE_FACTOR).
+    engineering units here (raw / SCALE_FACTOR); durations become seconds
+    (ticks * tick_s, tick_s in s/tick).
+
+    ``idle`` gives each analog channel's value before the run (engineering
+    units), node_0's analog state. The CFG doesn't carry idle values; missing
+    channels are assumed 0, which is exact for the temperature channels (the
+    ones that ramp on step 0).
     """
+    if tick_s <= 0:
+        raise ValueError("tick_s must be positive, got %r" % tick_s)
+    idle = idle or {}
     if len(defs) < recipe.n_channels:
         raise ValueError("CFG defines %d channels but recipe has %d"
                          % (len(defs), recipe.n_channels))
@@ -56,22 +74,29 @@ def smi_to_graph(recipe: SmiRecipe, defs: tuple[SmiChannelDef, ...],
             return cd.states[code]
         return "STATE_%d" % code
 
+    idle_analog = tuple(
+        float(idle.get(cd.name, 0.0)) if cd.ramp_no is not None else None
+        for _, cd in pairs)
+
     n = recipe.n_steps
     nodes = []
     for k in range(n + 1):
-        # Left limit: values reached by the end of step k-1 (step 0 for node 0).
+        # Left limit: values reached by the end of step k-1; idle for node 0.
+        # States switch at edge start, so node 0's states never show in a
+        # trace; step 0's are used (IPBuilder's idle states aren't in the CFG).
         prev = max(k - 1, 0)
         opens = label_at(k) if k < n else ""
         labels = (opens,) if opens and (k == 0 or opens != label_at(k - 1)) else ()
         nodes.append(Node(
-            id="n%02d" % k, analog=analog_at(prev), state=states_at(prev),
-            labels=labels))
+            id="n%02d" % k,
+            analog=idle_analog if k == 0 else analog_at(prev),
+            state=states_at(prev), labels=labels))
 
     edges = tuple(
         Edge(from_node=k, to_node=k + 1,
-             duration_s=float(recipe.durations_s[k]),
+             duration_s=recipe.durations_ticks[k] * tick_s,
              ramps=tuple(
-                 (RAMP_LINEAR if ch.ramp_flags[k] == 1 and k > 0 else RAMP_STEP)
+                 (RAMP_LINEAR if ch.ramp_flags[k] == 1 else RAMP_STEP)
                  if cd.ramp_no is not None else None
                  for ch, cd in pairs))
         for k in range(n))
@@ -150,15 +175,16 @@ def sample_analog(trace: AnalogTrace, t: float) -> float:
     return values[-1]
 
 
-def align_rows(layers: tuple[int, ...], timeline: Timeline) -> tuple[
-        tuple[int, ...], tuple[float, ...]]:
-    """Map datalog rows onto recipe time: (kept row indices, recipe times).
+def align_rows(layers: tuple[int, ...], timeline: Timeline,
+               tick_s: float) -> tuple[tuple[int, ...], tuple[float, ...]]:
+    """Map datalog rows onto recipe time: (kept row indices, times in s).
 
-    Real logs run at exactly the nominal pace but drop occasional rows
-    (verified: per-step row counts equal nominal durations), so recipe time
-    for a row is its step start plus its within-step row index — wall-clock
-    timestamps are NOT used. Leading rows with a stale layer from the previous
-    run are dropped, as are rows beyond a step's nominal duration.
+    The log writes one row per tool tick and drops none (verified: per-step
+    row counts equal the step's tick count), so a row's time is its step
+    start plus its within-step row index * tick_s. The logging PC's
+    timestamps are NOT used: they are 1 s-quantized and the tick is ~1.03 s,
+    so they skip a second every ~33 rows. Leading rows with a stale layer
+    from the previous run are dropped, as are rows beyond a step's tick count.
     """
     kept: list[int] = []
     times: list[float] = []
@@ -176,9 +202,9 @@ def align_rows(layers: tuple[int, ...], timeline: Timeline) -> tuple[
         step_rows = step_rows + 1 if layer == prev_layer else 0
         prev_layer = layer
         span = timeline.spans[k]
-        t = span.t0 + step_rows
-        if t >= span.t1:
+        if step_rows >= round((span.t1 - span.t0) / tick_s):
             continue
+        t = span.t0 + step_rows * tick_s
         kept.append(r)
         times.append(t)
     return tuple(kept), tuple(times)

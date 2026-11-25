@@ -8,6 +8,8 @@ Validation status (2026-07-17, SMI prototype — `Prototypes/GraphView/NOTES.md`
 empirically validated on real data: linear chains, T1 edges, left-limit node
 semantics, full-state nodes, `expect`, alignment by graph position. Untested:
 concurrency (§5), `Carried` values, conditional terminations/timeouts, loops.
+2026-11-24: time base fixed to physical seconds (§3); initial node = idle
+state (§2); break cases 13–15 added.
 
 ## 1. Channels and apparatus state
 
@@ -62,6 +64,13 @@ Positions taken:
 - **`achieved` predicates are on R, setpoints are on S.** "Be at 1050 °C" is a
   readback fact, not a setpoint fact. Edges that wait for a state to be reached
   reference the target node's `achieved` predicates.
+- **The initial node is the tool's idle state.** Before the first edge the
+  apparatus sits at its idle setpoints, which belong to the SystemDefinition
+  (Spec 01), not the recipe. The first edge transitions from idle like any
+  other: a `Linear` profile on it ramps from the idle value, not from the
+  first target (SMI does exactly this; a parser that seeds node 0 with the
+  first step's targets gets the start-up ramps wrong). Idle values a tool's
+  files don't record are an explicit, flagged assumption at import.
 
 ## 3. Edges
 
@@ -89,9 +98,13 @@ Edge:
   moves to suppress transients, as in motor control) and `ToolNative(params)`
   are anticipated extensions, not structural changes. R follows S through the
   tool dynamics; the recipe never specifies R trajectories.
-- **The graph is continuous-time.** Vendor discrete-time conventions (e.g.
-  SMI's ramp-reaches-target-on-the-last-second sampling) belong to parsers and
-  the tool's clock model (Spec 01 §3), never to the graph semantics.
+- **The graph is continuous-time, in physical seconds.** Every duration,
+  rate and timeout is in SI seconds. A vendor's recipe time unit is converted
+  at import through the tool's clock model (Spec 01 §3): SMI recipe
+  "seconds" are controller ticks of ~1.03 s, so a 1000-tick step is ~1030 s
+  in the graph. Vendor discrete-time conventions (e.g. SMI's
+  ramp-reaches-target-on-the-last-tick sampling) likewise belong to parsers
+  and the clock model, never to the graph semantics. *(Decided 2026-11-24.)*
 - **Termination** taxonomy:
   - **T1 Duration** — fixed Δt.
   - **T2 Readback predicate** — e.g. T_pyro ≥ 1000 degC; typically the target
@@ -209,8 +222,8 @@ Core structures (each a future spec or section):
 (and S(t) where the tool logs command echoes), raw column keys, timestamps as
 recorded. Sample index is the ground truth (monotone, complete); timestamps
 are *evidence*, interpreted through the tool's clock model (Spec 01 §3 — SMI:
-~1.03 s true cycle quantized to 1 s stamps, so wall clock drifts ~3% from
-recipe time). Input formats cannot be changed; nothing here is required of
+one row per ~1.03 s controller tick, stamped at 1 s resolution, so stamps
+skip a second every ~33 rows; no rows are dropped). Input formats cannot be changed; nothing here is required of
 them.
 
 Fundamental operations are pure projections:
@@ -257,9 +270,10 @@ Cases chosen to break the model above. Each names what it stresses.
    the log afterward?
 4. **Operator hold / manual intervention mid-run.** The log contains segments no
    recipe edge predicts. `align` must tolerate unmodeled intervals rather than
-   force-fitting them. Distinct from logger clock drift (SMI: timestamps drift
-   ~3% from sample index with no physical hold at all) — a hold is real tool
-   behavior; drift is measurement artifact. The clock model separates them.
+   force-fitting them. Distinct from the tick/timestamp mismatch (SMI:
+   timestamps advance ~3% faster than the row count with no physical hold
+   at all, because a tick is ~1.03 s) — a hold is real tool behavior; the
+   mismatch is a known clock property. The clock model separates them.
 5. **Genuinely parallel conditional sequences.** *Confirmed by critique
    (2026-07-16)*: vent-line source preparation — route source to vent, set MFC,
    stabilize on flow/pressure readback — overlaps a deposition step or smooth
@@ -290,6 +304,25 @@ Cases chosen to break the model above. Each names what it stresses.
     tier 2 (setpoint trajectory matching) or lower and still produce a
     RealizedRecipe with honest confidence. The SMI case (tier 1 available) has
     not exercised this path.
+13. **Recipe edited mid-run.** The operator changes and saves the recipe
+    while it runs; later steps follow the new version. One run, several
+    nominal recipes: the RealizedRecipe must reference a recipe *version*
+    per segment, and "nominal vs realized" comparison must use the version
+    in force at each step. Also: the file on disk after the run may not be
+    what ran at the start.
+14. **Operator skips a step mid-ramp.** The tool jumps to a later step and
+    ramps on from the channel's *current* value, not the skipped step's
+    target. The node reached has `Carried` values even in a recipe with no
+    conditional edges — `Carried` is not only for T2/T3 terminations.
+15. **Actuator saturation set outside the recipe.** A heater controller's
+    output limit (tool configuration, changed by hand between runs) caps
+    the heater, so the temperature readback settles short of the setpoint
+    while every setpoint is followed exactly. Dynamics are not a linear lag
+    (§7): `estimate` needs actuator limits from the SystemDefinition, and
+    those limits change between runs (definition epochs far shorter than
+    replumbs; `Brainstorming/02-SystemKnowledge.md`). A T2 "temperature
+    reached" edge would time out here; the timeout disposition is the
+    only protection.
 
 ## 10. Open questions
 
