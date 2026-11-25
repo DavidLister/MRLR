@@ -1,0 +1,543 @@
+"""Command-line interface.
+
+Functional core / imperative shell: ``run`` is pure. It takes the parsed
+arguments and the bytes of every input file and returns an Outcome (stdout
+text, stderr text, files to write, exit code). ``impure_main`` is the shell
+that reads the inputs, calls ``run`` and performs the Outcome.
+
+Exit codes: 0 ok; 1 check failed (validation errors, differences found,
+file not canonical); 2 bad usage or unreadable input.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import io
+import json
+import os
+import sys
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+from . import __version__, codec, edit, validate
+from .convert_smi import smi_to_recipe
+from .diff import diff
+from .model import Recipe, edge_profile
+from .smi import SMI_TICK_S, parse_cfg, parse_rcp
+from .timeline import expect, sample, span_at
+
+EXIT_OK, EXIT_FAIL, EXIT_USAGE = 0, 1, 2
+STDIO = "-"
+
+
+@dataclass(frozen=True)
+class Outcome:
+    code: int
+    stdout: str = ""
+    stderr: str = ""
+    writes: tuple[tuple[str, str], ...] = ()   # (path, text); "-" = stdout
+
+
+class UsageError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------- #
+# helpers (pure)
+# --------------------------------------------------------------------------- #
+
+
+def _text(inputs: Mapping[str, bytes], path: str) -> str:
+    try:
+        return inputs[path].decode("utf-8")
+    except UnicodeDecodeError:
+        raise UsageError("%s: not UTF-8 text" % path) from None
+
+
+def _load(inputs: Mapping[str, bytes], path: str) -> Recipe:
+    try:
+        return codec.loads(_text(inputs, path))
+    except codec.FormatError as exc:
+        raise UsageError("%s: %s" % (path, exc)) from None
+
+
+def _json(obj) -> str:
+    return json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
+
+
+def _num(x: float) -> str:
+    return format(x, ".10g")
+
+
+def _kv(text: str, opt: str) -> tuple[str, str]:
+    if "=" not in text:
+        raise UsageError("%s %r: expected KEY=VALUE" % (opt, text))
+    k, v = text.split("=", 1)
+    return k, v
+
+
+def _float(text: str, opt: str) -> float:
+    try:
+        return float(text)
+    except ValueError:
+        raise UsageError("%s: %r is not a number" % (opt, text)) from None
+
+
+def _ref_ch(text: str, opt: str) -> tuple[str, str, str]:
+    """'REF:CHANNEL=VALUE' -> (ref, channel, value)."""
+    k, v = _kv(text, opt)
+    if ":" not in k:
+        raise UsageError("%s %r: expected REF:CHANNEL=VALUE" % (opt, text))
+    ref, ch = k.split(":", 1)
+    return ref, ch, v
+
+
+def _output(text: str, args) -> Outcome:
+    """Write recipe text to -o / --in-place target, or stdout."""
+    target = getattr(args, "output", None) or STDIO
+    if getattr(args, "in_place", False):
+        target = args.file
+    return Outcome(EXIT_OK, writes=((target, text),))
+
+
+def _issues_obj(issues) -> list[dict]:
+    return [{"level": i.level, "where": i.where, "message": i.message} for i in issues]
+
+
+# --------------------------------------------------------------------------- #
+# commands (pure)
+# --------------------------------------------------------------------------- #
+
+
+def cmd_import_smi(args, inputs) -> Outcome:
+    try:
+        defs = parse_cfg(inputs[args.cfg])
+        rec = parse_rcp(inputs[args.rcp].decode("ascii", errors="replace"))
+    except (ValueError, IndexError) as exc:
+        raise UsageError("SMI parse error: %s" % exc) from None
+    idle = {k: _float(v, "--idle") for k, v in (_kv(t, "--idle") for t in args.idle)}
+    base = os.path.basename(args.rcp) if args.rcp != STDIO else ""
+    name = args.name or (os.path.splitext(base)[0] if base else "recipe")
+    try:
+        r = smi_to_recipe(rec, defs, name=name, source_name=base,
+                          tick_s=args.tick_s, idle=idle)
+    except ValueError as exc:
+        raise UsageError(str(exc)) from None
+    issues = validate.check(r)
+    out = _output(codec.dumps(r), args)
+    err = "".join("mrlr: %s\n" % validate.format_issue(i) for i in issues)
+    return Outcome(EXIT_FAIL if validate.errors(issues) else EXIT_OK,
+                   stderr=err, writes=out.writes)
+
+
+def cmd_validate(args, inputs) -> Outcome:
+    results = {}
+    failed = False
+    for path in args.files:
+        try:
+            issues = validate.check(_load(inputs, path))
+        except UsageError as exc:
+            results[path] = {"ok": False, "format_error": str(exc), "issues": []}
+            failed = True
+            continue
+        bad = bool(validate.errors(issues)) or (args.strict and bool(issues))
+        failed |= bad
+        results[path] = {"ok": not bad, "issues": _issues_obj(issues)}
+    if args.json:
+        return Outcome(EXIT_FAIL if failed else EXIT_OK, stdout=_json(results))
+    lines = []
+    for path, res in results.items():
+        if "format_error" in res:
+            lines.append("%s: format error: %s" % (path, res["format_error"]))
+            continue
+        for i in res["issues"]:
+            lines.append("%s: %s: %s: %s" % (path, i["level"], i["where"], i["message"]))
+        lines.append("%s: %s" % (path, "ok" if res["ok"] else "FAILED"))
+    return Outcome(EXIT_FAIL if failed else EXIT_OK, stdout="\n".join(lines) + "\n")
+
+
+def _edge_changes(r: Recipe, k: int) -> list[dict]:
+    e, a, b = r.edges[k], r.nodes[k], r.nodes[k + 1]
+    out = []
+    for c in r.channels:
+        sa, sb = a.setpoints[c.id], b.setpoints[c.id]
+        prof = edge_profile(e, c.id) if c.analog else None
+        if c.analog and sa.value != sb.value:
+            out.append({"channel": c.id, "field": "value", "from": sa.value,
+                        "to": sb.value, "unit": c.unit, "profile": prof})
+        if c.states and sa.state != sb.state:
+            out.append({"channel": c.id, "field": "state", "from": sa.state,
+                        "to": sb.state})
+    return out
+
+
+def _change_text(ch: dict) -> str:
+    if ch["field"] == "state":
+        return "%s %s->%s" % (ch["channel"], ch["from"], ch["to"])
+    unit = " " + ch["unit"] if ch["unit"] else ""
+    ramp = " ramp" if ch["profile"] == "linear" else ""
+    return "%s %s->%s%s%s" % (ch["channel"], _num(ch["from"]), _num(ch["to"]),
+                              unit, ramp)
+
+
+def cmd_show(args, inputs) -> Outcome:
+    r = _load(inputs, args.file)
+    issues = validate.check(r)
+    if validate.errors(issues):
+        return Outcome(EXIT_FAIL, stderr="".join(
+            "mrlr: %s: %s\n" % (args.file, validate.format_issue(i)) for i in issues))
+    tl = expect(r)
+    edges = []
+    for k, (e, s) in enumerate(zip(r.edges, tl.spans)):
+        edges.append({"index": k, "id": e.id, "from": e.from_node, "to": e.to_node,
+                      "t0_s": s.t0_s, "duration_s": e.terminate.seconds,
+                      "step": s.label, "opens_step": list(r.nodes[k].labels),
+                      "changes": _edge_changes(r, k)})
+    p = r.provenance
+    summary = {
+        "name": r.name,
+        "provenance": {"source_format": p.source_format, "source_name": p.source_name,
+                       "tool_tick_s": p.tool_tick_s, "assumptions": list(p.assumptions)},
+        "duration_s": tl.duration_s,
+        "counts": {"channels": len(r.channels), "nodes": len(r.nodes),
+                   "edges": len(r.edges), "layers": len(r.layers)},
+        "edges": edges,
+        "layers": codec.recipe_to_obj(r)["layers"],
+        "issues": _issues_obj(issues),
+    }
+    if args.json:
+        return Outcome(EXIT_OK, stdout=_json(summary))
+
+    src = ("%s: %s" % (p.source_format, p.source_name or "-")) if p.source_format else "authored"
+    lines = ["recipe: %s  (%s)" % (r.name, src),
+             "duration: %s s (%.2f min)   channels: %d   nodes: %d   edges: %d   layers: %d"
+             % (_num(round(tl.duration_s, 6)), tl.duration_s / 60, len(r.channels),
+                len(r.nodes), len(r.edges), len(r.layers))]
+    if p.assumptions:
+        lines.append("assumptions:")
+        lines += ["  - " + a for a in p.assumptions]
+    for i in issues:
+        lines.append(validate.format_issue(i))
+    rows = [("edge", "from->to", "t0_s", "dur_s", "step", "changes at/over edge")]
+    for ed in edges:
+        step = ed["step"] + (" *" if ed["opens_step"] else "")
+        rows.append((ed["id"], "%s->%s" % (ed["from"], ed["to"]),
+                     "%.1f" % ed["t0_s"], _num(ed["duration_s"]), step,
+                     "; ".join(_change_text(c) for c in ed["changes"]) or "-"))
+    widths = [max(len(row[j]) for row in rows) for j in range(5)]
+    for row in rows:
+        lines.append("  ".join(row[j].ljust(widths[j]) for j in range(5)) + "  " + row[5])
+    lines.append("(* = edge opens a nominal step; values in channel units, times in s)")
+    for ly in r.layers:
+        tgt = ("%s nm %s" % (_num(ly.target.thickness_nm), ly.target.material)
+               if ly.target else "no target")
+        contrib = ", ".join("%s%s" % ("+" if s > 0 else "-", n) for n, s in ly.contributions)
+        lines.append("layer %s: %s  [%s]" % (ly.id, tgt, contrib))
+    return Outcome(EXIT_OK, stdout="\n".join(lines) + "\n")
+
+
+def cmd_channels(args, inputs) -> Outcome:
+    r = _load(inputs, args.file)
+    rows = [{"id": c.id, "kind": c.kind, "unit": c.unit,
+             "unit_provenance": c.unit_provenance, "analog": c.analog,
+             "states": list(c.states)} for c in r.channels]
+    if args.json:
+        return Outcome(EXIT_OK, stdout=_json(rows))
+    table = [("id", "kind", "unit", "unit_prov", "analog", "states")] + [
+        (x["id"], x["kind"], x["unit"] or "-", x["unit_provenance"],
+         "yes" if x["analog"] else "no", ",".join(x["states"]) or "-") for x in rows]
+    widths = [max(len(t[j]) for t in table) for j in range(5)]
+    return Outcome(EXIT_OK, stdout="".join(
+        "  ".join(t[j].ljust(widths[j]) for j in range(5)) + "  " + t[5] + "\n"
+        for t in table))
+
+
+def cmd_timeline(args, inputs) -> Outcome:
+    r = _load(inputs, args.file)
+    try:
+        tl = expect(r)
+    except ValueError as exc:
+        return Outcome(EXIT_FAIL, stderr="mrlr: %s: %s\n" % (args.file, exc))
+    ids = [c.id for c in r.channels]
+    chans = args.channel or ids
+    unknown = [c for c in chans if c not in ids]
+    if unknown:
+        raise UsageError("unknown channel(s): %s" % ", ".join(unknown))
+    if args.at:
+        times = [_float(t, "--at") for t in args.at]
+    elif args.dt is not None:
+        if args.dt <= 0:
+            raise UsageError("--dt must be > 0")
+        n = int(tl.duration_s / args.dt + 1e-9)
+        times = [k * args.dt for k in range(n + 1)]
+        if times[-1] < tl.duration_s - 1e-9:
+            times.append(tl.duration_s)
+    else:
+        times = [s.t0_s for s in tl.spans] + [tl.duration_s]
+    bad = [t for t in times if not 0 <= t <= tl.duration_s]
+    if bad:
+        raise UsageError("time(s) outside 0..%s s: %s"
+                         % (_num(tl.duration_s), ", ".join(map(_num, bad))))
+
+    chs = [r.channel(c) for c in chans]
+    records = []
+    for t in times:
+        sp = sample(r, tl, t)
+        span = span_at(tl, t)
+        rec = {"t_s": t, "edge": span.edge_id if span else "",
+               "step": span.label if span else ""}
+        for c in chs:
+            if c.analog:
+                rec[c.id] = sp[c.id].value
+            if c.states:
+                rec[c.id + " state"] = sp[c.id].state
+        records.append(rec)
+    if args.format == "json":
+        units = {c.id: c.unit for c in chs if c.analog}
+        return Outcome(EXIT_OK, stdout=_json({"units": units, "samples": records}))
+
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\n")
+    header = ["t_s", "edge", "step"]
+    for c in chs:
+        if c.analog:
+            header.append("%s (%s)" % (c.id, c.unit) if c.unit else c.id)
+        if c.states:
+            header.append(c.id + " state")
+    w.writerow(header)
+    for rec in records:
+        w.writerow([_num(v) if isinstance(v, float) else v for v in rec.values()])
+    return Outcome(EXIT_OK, stdout=buf.getvalue())
+
+
+def cmd_diff(args, inputs) -> Outcome:
+    changes = diff(_load(inputs, args.a), _load(inputs, args.b))
+    code = EXIT_FAIL if changes else EXIT_OK
+    if args.json:
+        return Outcome(code, stdout=_json([{"where": c.where, "a": c.a, "b": c.b}
+                                           for c in changes]))
+    return Outcome(code, stdout="".join(
+        "%s: %r -> %r\n" % (c.where, c.a, c.b) for c in changes))
+
+
+def _edit_ops(args) -> list:
+    ops = []
+    for kind, text in args.ops:
+        if kind == "set":
+            ref, ch, v = _ref_ch(text, "--set")
+            ops.append(edit.SetValue(ref, ch, _float(v, "--set")))
+        elif kind == "state":
+            ref, ch, v = _ref_ch(text, "--state")
+            ops.append(edit.SetState(ref, ch, v))
+        elif kind == "duration":
+            ref, v = _kv(text, "--duration")
+            ops.append(edit.SetDuration(ref, _float(v, "--duration")))
+        elif kind == "profile":
+            ref, ch, v = _ref_ch(text, "--profile")
+            ops.append(edit.SetProfile(ref, ch, v))
+        elif kind == "labels":
+            ref, v = _kv(text, "--labels")
+            ops.append(edit.SetLabels(ref, tuple(x for x in v.split(",") if x)))
+        elif kind == "name":
+            ops.append(edit.SetName(text))
+    return ops
+
+
+def cmd_edit(args, inputs) -> Outcome:
+    if not args.ops:
+        raise UsageError("edit: no operations given")
+    r = _load(inputs, args.file)
+    try:
+        r = edit.apply(r, _edit_ops(args))
+    except edit.EditError as exc:
+        raise UsageError("edit: %s" % exc) from None
+    issues = validate.check(r)
+    err = "".join("mrlr: %s\n" % validate.format_issue(i) for i in issues)
+    if validate.errors(issues) and not args.force:
+        return Outcome(EXIT_FAIL, stderr=err + "mrlr: not written (use --force)\n")
+    out = _output(codec.dumps(r), args)
+    return Outcome(EXIT_FAIL if validate.errors(issues) else EXIT_OK,
+                   stderr=err, writes=out.writes)
+
+
+def cmd_fmt(args, inputs) -> Outcome:
+    if args.in_place and args.check:
+        raise UsageError("fmt: --check and --in-place are exclusive")
+    if len(args.files) > 1 and not (args.check or args.in_place):
+        raise UsageError("fmt: several files need --check or --in-place")
+    writes, msgs, code = [], [], EXIT_OK
+    for path in args.files:
+        canon = codec.dumps(_load(inputs, path))
+        same = canon == _text(inputs, path)
+        if args.check:
+            if not same:
+                msgs.append("%s: not canonical" % path)
+                code = EXIT_FAIL
+        elif args.in_place:
+            if not same:
+                writes.append((path, canon))
+        else:
+            writes.append((STDIO, canon))
+    return Outcome(code, stdout="".join(m + "\n" for m in msgs), writes=tuple(writes))
+
+
+# --------------------------------------------------------------------------- #
+# argument parsing (pure)
+# --------------------------------------------------------------------------- #
+
+
+class _OpAction(argparse.Action):
+    """Collect edit operations in command-line order as (kind, text)."""
+
+    def __call__(self, parser, ns, value, option_string=None):
+        ops = list(getattr(ns, "ops", None) or [])
+        ops.append((self.const, value))
+        ns.ops = ops
+
+
+EPILOG = """\
+recipe files are JSON (format mrlr-recipe v0); "-" reads stdin / writes stdout.
+times are physical seconds; analog values are in each channel's unit.
+exit codes: 0 ok, 1 check failed / differences, 2 usage or input error.
+"""
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="mrlr", description="MRLR recipe tool (Spec 00 recipe graph, format v0).",
+        epilog=EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--version", action="version", version="mrlr " + __version__)
+    sub = p.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    def out_opts(sp, in_place: bool):
+        sp.add_argument("-o", "--output", metavar="FILE",
+                        help="write the recipe here (default: stdout)")
+        if in_place:
+            sp.add_argument("-i", "--in-place", action="store_true",
+                            help="overwrite the input file")
+
+    s = sub.add_parser("import-smi", help="convert an SMI IPBuilder .rcp to a recipe")
+    s.add_argument("rcp", help=".rcp recipe file")
+    s.add_argument("--cfg", required=True, help="the tool's IPBUILDER.CFG")
+    s.add_argument("--tick-s", type=float, default=SMI_TICK_S,
+                   help="seconds per tool tick (default %(default)s)")
+    s.add_argument("--idle", action="append", default=[], metavar="CHANNEL=VALUE",
+                   help="pre-run analog value (channel unit); default 0; repeatable")
+    s.add_argument("--name", help="recipe name (default: file stem)")
+    out_opts(s, in_place=False)
+    s.set_defaults(func=cmd_import_smi, inputs=lambda a: [a.rcp, a.cfg])
+
+    s = sub.add_parser("validate", help="check recipe files")
+    s.add_argument("files", nargs="+", metavar="FILE")
+    s.add_argument("--strict", action="store_true", help="warnings also fail")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_validate, inputs=lambda a: a.files)
+
+    s = sub.add_parser("show", help="summary and edge-by-edge changes")
+    s.add_argument("file", metavar="FILE")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_show, inputs=lambda a: [a.file])
+
+    s = sub.add_parser("channels", help="list channels")
+    s.add_argument("file", metavar="FILE")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_channels, inputs=lambda a: [a.file])
+
+    s = sub.add_parser("timeline", help="sample expected setpoints S(t)",
+                       description="Sample the expected setpoint trajectory "
+                       "(trivial tool model: no lag). Default times: each edge "
+                       "start and the end. Right-continuous: at an edge start, "
+                       "that edge's jumps/switches have happened.")
+    s.add_argument("file", metavar="FILE")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--at", action="append", metavar="T", help="sample time (s); repeatable")
+    g.add_argument("--dt", type=float, metavar="DT", help="uniform step (s), plus the end")
+    s.add_argument("--channel", action="append", metavar="ID", help="only these; repeatable")
+    s.add_argument("--format", choices=("csv", "json"), default="csv")
+    s.set_defaults(func=cmd_timeline, inputs=lambda a: [a.file])
+
+    s = sub.add_parser("diff", help="structural differences (exit 1 if any)")
+    s.add_argument("a", metavar="A")
+    s.add_argument("b", metavar="B")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_diff, inputs=lambda a: [a.a, a.b])
+
+    s = sub.add_parser(
+        "edit", help="apply edits, write the result",
+        description="Operations apply in command-line order. REF is a node or "
+        "edge id or 0-based index. Node k is the state reached at the end of "
+        "edge k-1, so to change what edge k drives a channel to, edit node k+1.")
+    s.add_argument("file", metavar="FILE")
+    s.add_argument("--set", action=_OpAction, const="set", metavar="NODE:CHANNEL=VALUE",
+                   help="analog setpoint (channel unit)")
+    s.add_argument("--state", action=_OpAction, const="state",
+                   metavar="NODE:CHANNEL=STATE", help="discrete state")
+    s.add_argument("--duration", action=_OpAction, const="duration",
+                   metavar="EDGE=SECONDS", help="edge duration (s)")
+    s.add_argument("--profile", action=_OpAction, const="profile",
+                   metavar="EDGE:CHANNEL=step|linear", help="transition profile")
+    s.add_argument("--labels", action=_OpAction, const="labels",
+                   metavar="NODE=L1,L2", help="nominal-step labels (empty clears)")
+    s.add_argument("--name", action=_OpAction, const="name", metavar="NAME",
+                   help="rename the recipe")
+    s.add_argument("--force", action="store_true",
+                   help="write even if the result has validation errors")
+    out_opts(s, in_place=True)
+    s.set_defaults(func=cmd_edit, inputs=lambda a: [a.file], ops=[])
+
+    s = sub.add_parser("fmt", help="rewrite in canonical form")
+    s.add_argument("files", nargs="+", metavar="FILE")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--check", action="store_true", help="exit 1 if not canonical")
+    g.add_argument("-i", "--in-place", action="store_true")
+    s.set_defaults(func=cmd_fmt, inputs=lambda a: a.files)
+
+    return p
+
+
+def run(args: argparse.Namespace, inputs: Mapping[str, bytes]) -> Outcome:
+    try:
+        return args.func(args, inputs)
+    except UsageError as exc:
+        return Outcome(EXIT_USAGE, stderr="mrlr: %s\n" % exc)
+
+
+# --------------------------------------------------------------------------- #
+# shell
+# --------------------------------------------------------------------------- #
+
+
+def impure_main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    requested = list(args.inputs(args))
+    paths = list(dict.fromkeys(requested))
+    if requested.count(STDIO) > 1:
+        print("mrlr: stdin (-) can be used once", file=sys.stderr)
+        return EXIT_USAGE
+    inputs = {}
+    for path in paths:
+        try:
+            if path == STDIO:
+                inputs[path] = sys.stdin.buffer.read()
+            else:
+                with open(path, "rb") as fh:
+                    inputs[path] = fh.read()
+        except OSError as exc:
+            print("mrlr: %s: %s" % (path, exc.strerror), file=sys.stderr)
+            return EXIT_USAGE
+
+    out = run(args, inputs)
+    if out.stdout:
+        sys.stdout.write(out.stdout)
+    for path, text in out.writes:
+        if path == STDIO:
+            sys.stdout.write(text)
+        else:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            os.replace(tmp, path)
+    if out.stderr:
+        sys.stderr.write(out.stderr)
+    return out.code

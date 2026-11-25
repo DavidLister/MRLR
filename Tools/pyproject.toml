@@ -1,0 +1,17 @@
+[project]
+name = "mrlr"
+version = "0.1.0"
+description = "MRLR recipe graph: representation, converters, CLI"
+requires-python = ">=3.11"
+dependencies = []
+license = "MIT"
+
+[project.scripts]
+mrlr = "mrlr.cli:impure_main"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["mrlr"]
