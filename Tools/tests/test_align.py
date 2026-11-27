@@ -10,7 +10,7 @@ import datetime as dt
 import unittest
 from dataclasses import replace
 
-from mrlr.align import Tolerances, align, fingerprint, match
+from mrlr.align import Tolerances, align, fingerprint, match, route_agreement
 from mrlr.convert_smi import smi_to_recipe
 from mrlr.edit import SetState, apply
 from mrlr.runlog import Clock, LogRow, Source, pattern_fraction, runlog_from_obj, runlog_to_obj, summarize
@@ -149,6 +149,19 @@ class TestAlign(unittest.TestCase):
         r1b = replace(r1, name="copy")
         res = match(log, [r1, r1b, r2], resolve(system(True), None), LOOSE)
         self.assertEqual(set(res.best), {"synthetic", "copy"})
+
+    def test_route_agreement_finds_an_over_firing_rule(self):
+        # a rule missing a condition: "MFC_A RUN" also fires when only DO3 differs... model it as a rule on VALVE_A
+        # that ignores the valve and keys on an always-on output: it over-fires wherever the recipe says CLOSED
+        bad = RouteRule("VALVE_A", "OPEN", (), ("DO3",), None, None, None, "inferred")   # DO3 is always 0
+        view = resolve(SystemDefinition("x", bindings_from_smi_cfg(DEFS), (ROUTES[0], bad)), None)
+        rr = align(runlog(rows_for(self.r)), self.r, view)
+        agg = route_agreement([("p1", rr)])
+        good = agg[("MFC_A=RUN", "p1")]
+        over = agg[("VALVE_A=OPEN", "p1")]
+        self.assertEqual(good["miss_on"] + good["miss_off"], 0)
+        self.assertGreater(over["miss_off"], 0)
+        self.assertEqual(over["miss_on"], 0)
 
     def test_fragment_is_insufficient(self):
         nominal = [round(e.terminate.seconds / TICK) for e in self.r.edges]

@@ -47,6 +47,14 @@ Positions are proposals for Spec 00/01, for critique.
 - **Bakes and conditioning runs are epoch evidence.** They repeat the same recipe for years; their readbacks (base
   pressure, heater power for a setpoint) trend with hardware changes and are a cheap maintenance signal (use case 7).
 
+- **Validate route rules by agreement rate per period, across many runs** (`align.route_agreement`). A rule can over-fire
+  everywhere because it lacks a condition: for example, a changeover valve that sends carrier, not reagent, through
+  the same line (the flow controller still reads flow). Adding the condition fixes it in every period, so no epoch
+  is needed. A rule that is right in one period and wrong in another marks an epoch boundary; a rule
+  that over-fires everywhere lacks a condition.
+- **The few steps where a validated rule still disagrees are worth a human look**, not a model change: for example, a step whose valve
+  state contradicts the recipe (a manual override, or a deliberate change).
+
 ## Clocks
 
 - **Every raw stream needs a clock binding with an uncertainty**, not an offset: controller and

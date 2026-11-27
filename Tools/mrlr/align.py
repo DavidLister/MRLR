@@ -386,3 +386,24 @@ def to_obj(x) -> dict:
     if isinstance(x, RealizedRecipe):
         obj = {"format": "mrlr-realized", "version": 0, **obj}
     return obj
+
+
+# ---------------------------------------------------------------- route-rule validation across runs
+def route_agreement(realized: Sequence[tuple[str, RealizedRecipe]]) -> dict:
+    """Per (route rule, period) agreement between the recipes' discrete states and the logged outputs, over many
+    aligned runs: {(check key, period): {"ok", "miss_on", "miss_off"}}. `realized` pairs a period label (e.g. a year)
+    with a RealizedRecipe aligned against the run's identified recipe.
+
+    This is how a SystemDefinition's route rules are validated and their epochs found: a rule that agrees on ~100 % of
+    steps in one period and ~50 % in another marks an epoch boundary; one that over-fires (miss_off) in every period
+    lacks a condition (a changeover valve that sends carrier, not reagent, through the same line)."""
+    out: dict = {}
+    for period, rr in realized:
+        for e in rr.edges:
+            for key, st in e.states.items():
+                if st.ok is None or st.basis != "route_rule":
+                    continue
+                want = st.expected_state == key.split("=", 1)[1]
+                c = out.setdefault((key, period), {"ok": 0, "miss_on": 0, "miss_off": 0})
+                c["ok" if st.ok else ("miss_on" if want else "miss_off")] += 1
+    return out
