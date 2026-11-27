@@ -1,0 +1,216 @@
+"""align / match / RunLog v0 on synthetic logs (no real data: the repo is public).
+
+Rows are generated from the synthetic recipe's expected timeline (`expect`), then perturbed: a stale first row and
+idle before the run, a pause, a step ended early, a skipped step, a live edit, a different routed source.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import unittest
+from dataclasses import replace
+
+from mrlr.align import Tolerances, align, fingerprint, match
+from mrlr.convert_smi import smi_to_recipe
+from mrlr.edit import SetState, apply
+from mrlr.runlog import Clock, LogRow, Source, pattern_fraction, runlog_from_obj, runlog_to_obj, summarize
+from mrlr.smi import SMI_TICK_S, parse_cfg, parse_rcp
+from mrlr.smi_log import Counts, iter_rows, layout
+from mrlr.system import LogBinding, RouteRule, SystemDefinition, bindings_from_smi_cfg, resolve
+from mrlr.timeline import expect, sample
+
+from tests import synthetic_smi
+
+TICK = SMI_TICK_S
+DEFS = parse_cfg(synthetic_smi.cfg_bytes())
+ECHO = tuple(f"AO{d.analog_no}" for d in DEFS if d.ramp_no is not None)
+ANALOG = tuple(d.name for d in DEFS if d.ramp_no is not None)
+DOUT = ("DO1", "DO2", "DO3")
+# routes: MFC_A in RUN = DO1 on; VALVE_A OPEN = DO2 on; DO3 is an unrelated output
+ROUTES = (RouteRule("MFC_A", "RUN", ("DO1",), (), None, None, None, "confirmed"),
+          RouteRule("VALVE_A", "OPEN", ("DO2",), (), None, None, None, "confirmed"))
+LOOSE = Tolerances(min_checks=10)
+
+
+def recipe():
+    return smi_to_recipe(parse_rcp(synthetic_smi.rcp_text()), DEFS, name="synthetic", source_name="synthetic.rcp",
+                         tick_s=TICK)
+
+
+def system(routes=True):
+    return SystemDefinition("synthetic", bindings_from_smi_cfg(DEFS), ROUTES if routes else ())
+
+
+def rows_for(r, *, ticks=None, pause=None, skip=(), live=None, stale=True, idle=0, states_override=None):
+    """Rows of a run of recipe `r`. ticks: per-edge tick counts (default: nominal). pause: (edge, after_tick, n).
+    skip: edges with zero rows. live: (edge, channel, value from mid-edge on). states_override: {edge: {ch: state}}."""
+    tl = expect(r)
+    n = len(r.edges)
+    ticks = list(ticks or [round(e.terminate.seconds / TICK) for e in r.edges])
+    out = []
+    stamp = lambda i: f"row{i}"  # noqa: E731
+
+    def row(step, state, t, edge):
+        sp = sample(r, tl, t)
+        echo = []
+        for cid in ANALOG:
+            v = sp[cid].value
+            if live and live[0] == edge and live[1] == cid and t >= t_edge[edge] + 0.5 * r.edges[edge].terminate.seconds:
+                v = live[2]
+            echo.append(round(v, 6))
+        st = {cid: sp[cid].state for cid in ("MFC_A", "VALVE_A")}
+        if states_override and edge in states_override:
+            st.update(states_override[edge])
+        dout = ("1" if st["MFC_A"] == "RUN" else "0") + ("1" if st["VALVE_A"] == "OPEN" else "0") + "0"
+        rb = tuple(x + 0.01 for x in echo)
+        return LogRow(step, n, 0, state, stamp(len(out)), tuple(echo), rb, dout)
+
+    t_edge = [sum(e.terminate.seconds for e in r.edges[:k]) for k in range(n)]
+    if stale:
+        out.append(LogRow(3, n, 0, "RUN", "stale", (0.0,) * len(ANALOG), (0.0,) * len(ANALOG), "000"))
+    for _ in range(idle):
+        out.append(LogRow(0, 0, 0, "IDLE", stamp(len(out)), (0.0,) * len(ANALOG), (0.0,) * len(ANALOG), "000"))
+    for k in range(n):
+        if k in skip:
+            continue
+        dur = r.edges[k].terminate.seconds
+        for j in range(ticks[k]):
+            # SMI convention: a ramp reaches its target on the step's last tick (sample at the tick's end,
+            # left limit at the edge end so the next edge's jump isn't seen)
+            t = min(t_edge[k] + (j + 1) * dur / max(ticks[k], 1), t_edge[k] + dur - 1e-9)
+            out.append(row(k + 1, "RUN", t, k))
+            if pause and pause[0] == k and j == pause[1]:
+                for _ in range(pause[2]):
+                    out.append(row(k + 1, "PAUSE", t, k))
+    return out
+
+
+def runlog(rows):
+    return summarize(rows, echo_keys=ECHO, readback_keys=tuple(k.replace("AO", "AI") for k in ECHO), dout_keys=DOUT,
+                     source=Source("synthetic", "synthetic.log", None, None), clock=Clock("tool", TICK, 1.0, None))
+
+
+class TestAlign(unittest.TestCase):
+    def setUp(self):
+        self.r = recipe()
+        self.view = resolve(system(), None)
+
+    def test_clean_run_with_stale_row_and_idle(self):
+        log = runlog(rows_for(self.r, idle=500))
+        self.assertTrue(log.stale_first_row)
+        rr = align(log, self.r, self.view)
+        self.assertEqual(rr.status, "aligned")
+        self.assertEqual(rr.start_row, 501)          # stale row 0 + 500 idle rows
+        self.assertTrue(rr.completed)
+        self.assertEqual(rr.score, 1.0)
+        self.assertTrue(all(e.status == "reached" for e in rr.edges))
+        self.assertTrue(all(e.duration_ok in (True, None) for e in rr.edges))
+        self.assertGreater(rr.checks.n_state, 0)
+
+    def test_pause_early_end_and_skip(self):
+        nominal = [round(e.terminate.seconds / TICK) for e in self.r.edges]
+        ticks = list(nominal)
+        ticks[1] = nominal[1] // 2                   # edge 1 ended early by the operator
+        log = runlog(rows_for(self.r, ticks=ticks, pause=(2, 5, 7), skip=(3,)))
+        rr = align(log, self.r, self.view)
+        e1, e2, e3, e4 = rr.edges[1], rr.edges[2], rr.edges[3], rr.edges[4]
+        self.assertIn("ended_early", e1.flags)
+        self.assertIn("paused", e2.flags)
+        self.assertAlmostEqual(e2.pause_s, 7 * TICK, places=2)
+        self.assertEqual(e3.status, "skipped")
+        self.assertEqual(e4.status, "reached")
+        # Carried: the edge after a skip starts from the logged value, not the skipped node's target
+        self.assertIsNotNone(e4.channels["TEMP_A"].entry)
+        self.assertTrue(rr.completed)
+
+    def test_live_edit_on_a_hold(self):
+        # MFC_B holds 2000 on edge 2 (Step); the operator moves it to 2500 halfway
+        log = runlog(rows_for(self.r, live=(2, "MFC_B", 2500.0)))
+        rr = align(log, self.r, self.view)
+        ch = rr.edges[2].channels["MFC_B"]
+        self.assertTrue(ch.live_edit)
+        self.assertIn("live_edit", rr.edges[2].flags)
+        self.assertAlmostEqual(ch.exit, 2500.0)
+
+    def test_match_states_only_difference(self):
+        r1 = self.r
+        # r2: same analog values and the same switching steps (VALVE_A still opens on edges 2-3), but MFC_A stays on
+        # VENT: a different routed source at the same steps. Only route rules can tell them apart.
+        r2 = replace(apply(r1, [SetState(r1.edges[k].to_node, "MFC_A", "VENT") for k in (2, 3)]), name="other")
+        self.assertNotEqual(fingerprint(r1), fingerprint(r2))
+        log = runlog(rows_for(r1))
+        with_rules = match(log, [r1, r2], resolve(system(True), None), LOOSE)
+        self.assertEqual(with_rules.status, "identified")
+        self.assertEqual(with_rules.best, ("synthetic",))
+        without = match(log, [r1, r2], resolve(system(False), None), LOOSE)
+        self.assertEqual(without.status, "ambiguous")
+        self.assertTrue(any("MFC_A state" in d for d in without.differs_in))
+        # copies are one candidate
+        r1b = replace(r1, name="copy")
+        res = match(log, [r1, r1b, r2], resolve(system(True), None), LOOSE)
+        self.assertEqual(set(res.best), {"synthetic", "copy"})
+
+    def test_fragment_is_insufficient(self):
+        nominal = [round(e.terminate.seconds / TICK) for e in self.r.edges]
+        rows = rows_for(self.r)
+        cut = 1 + nominal[0] + 3                    # stale row + edge 0 + 3 ticks of edge 1
+        res = match(runlog(rows[:cut]), [self.r], self.view)     # default min_checks = 60
+        self.assertEqual(res.status, "insufficient")
+
+
+class TestRunLog(unittest.TestCase):
+    def test_summary_equals_brute_force_and_json_roundtrip(self):
+        r = recipe()
+        rows = rows_for(r, pause=(1, 3, 4))
+        log = runlog(rows)
+        # brute force per segment
+        segs = []
+        for row in rows:
+            key = (row.step, row.loop_pass, row.state)
+            if not segs or segs[-1][0] != key:
+                segs.append([key, []])
+            segs[-1][1].append(row)
+        self.assertEqual(len(segs), len(log.segments))
+        for (key, rs), s in zip(segs, log.segments):
+            self.assertEqual((s.step, s.loop_pass, s.state), key)
+            self.assertEqual(s.n_rows, len(rs))
+            for i, k in enumerate(ECHO):
+                vals = [x.echo[i] for x in rs]
+                self.assertEqual(s.echo[k].min, min(vals))
+                self.assertEqual(s.echo[k].last, vals[-1])
+            frac = pattern_fraction(s, DOUT, ("DO1",))
+            self.assertAlmostEqual(frac, sum(x.dout[0] == "1" for x in rs) / len(rs))
+        self.assertEqual(runlog_from_obj(runlog_to_obj(log)), log)
+
+    def test_smi_rows_with_nul_tail_and_short_row(self):
+        header = ("Date,Time,State,Warning,Alarm,Layer,Total Layer,Loop,Loop Count,Loop Counter,"
+                  "DO1,DO2,AI1,AO1")
+        lay = layout(header)
+        lines = ["1/2/2026,1:00:00 PM,RUN,False,False,1,2,0,0,0,1,0,10.5,10\n",
+                 "1/2/2026,1:00:01 PM,RUN,False,False,1,2,0,0,0,1,0,10.6,10\n",
+                 "1/2/2026,1:00:02 PM,RUN,False,False,2,2,0,0,0,0,1,20.1,20\n",
+                 "1/2/2026,1:00:03 PM,RUN,False\n",
+                 "\x00\x00\x00\x00\n"]
+        counts = Counts()
+        rows = list(iter_rows(lines, lay, counts))
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(counts.bad_rows, 1)
+        self.assertEqual(counts.nul_lines, 1)
+        self.assertEqual(rows[2].dout, "01")
+        self.assertEqual(rows[0].echo, (10.0,))
+
+
+class TestSystem(unittest.TestCase):
+    def test_epoch_resolution(self):
+        a = LogBinding("MFC_A", "echo", "AO3", 1.0, None, dt.date(2025, 1, 31), "confirmed")
+        b = LogBinding("MFC_A", "echo", "AO7", 1.0, dt.date(2025, 2, 1), None, "confirmed")
+        s = SystemDefinition("x", (a, b), ())
+        self.assertEqual(resolve(s, dt.date(2025, 1, 31)).echo["MFC_A"].column_key, "AO3")
+        self.assertEqual(resolve(s, dt.date(2025, 2, 1)).echo["MFC_A"].column_key, "AO7")
+        c = LogBinding("MFC_A", "echo", "AO9", 1.0, dt.date(2025, 1, 15), dt.date(2025, 2, 15), "inferred")
+        with self.assertRaises(ValueError):
+            resolve(SystemDefinition("x", (a, b, c), ()), dt.date(2025, 2, 1))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,388 @@
+"""`align` and `match` v0 (Spec 00 §8): a RunLog against a recipe, by the position channel (tier 1 only).
+
+align(log, recipe, view, tol) -> RealizedRecipe
+    The run starts at the first RUN segment (an earlier stale row and idle are outside it). Segment (step k, pass 0)
+    maps to edge k-1; the map is monotone by construction. A step going backwards, a loop pass > 0 (loops are not in
+    format v0) or a step beyond the recipe is an Unmodeled interval, recorded and never force-fitted. Per edge:
+    realized duration (RUN ticks; PAUSE apart), per-channel residuals (command echo vs commanded target: the held
+    mode for Step profiles, the last value for Linear), readback statistics, and discrete-state agreement through
+    the SystemView's route rules (or a transition check when there are none). Skipped edges and live edits are
+    flagged; the next edge's entry is the logged value (Carried, break case 14).
+
+match(log, candidates, view, tol) -> MatchResult
+    Candidates are grouped by content fingerprint (identical copies are one candidate with several names), filtered
+    by step count, aligned, and scored as weighted agreement. 'identified' needs score >= 0.97, a margin >= 0.01 over
+    the next group and >= 60 checks; fewer checks is 'insufficient' whatever the score. Two candidates that differ
+    only in discrete states can't be told apart without route rules: they come back 'ambiguous' with `differs_in`.
+
+Thresholds and weights are parameters, empirical from one tool (an index of ~800 runs); see Brainstorming 03.
+Confidence is the agreement fraction and the check counts, not a probability.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+
+from .codec import recipe_to_obj
+from .model import PROFILE_LINEAR, Recipe, edge_profile, frozen_map
+from .runlog import RunLog, Segment, pattern_fraction
+from .system import SystemView
+
+ACTIVE_STATES = ("RUN", "PAUSE")
+
+
+@dataclass(frozen=True)
+class Tolerances:
+    duration_ticks: float = 3.0        # absolute floor, ticks
+    duration_rel: float = 0.02
+    analog_abs: float = 0.15           # absolute floor, channel unit (per-channel floors come later)
+    analog_rel: float = 0.005
+    state_weight: float = 3.0          # a route-rule check counts as 3 analog checks
+    min_checks: int = 60
+    identify_score: float = 0.97
+    identify_margin: float = 0.01
+    probable_score: float = 0.85
+
+
+@dataclass(frozen=True)
+class ChannelResidual:
+    target: float
+    realized: float | None             # None: no binding / not logged
+    entry: float | None
+    exit: float | None
+    residual: float | None
+    ok: bool | None                    # None: unchecked
+    basis: str                         # hold_mode | ramp_last | unchecked
+    live_edit: bool
+    driven: bool                       # the recipe moves this channel away from 0 somewhere
+    readback: Mapping[str, float] | None
+
+
+@dataclass(frozen=True)
+class StateCheck:
+    expected_state: str | None
+    agree_fraction: float | None
+    ok: bool | None
+    basis: str                         # route_rule | transition | unchecked
+
+
+@dataclass(frozen=True)
+class RealizedEdge:
+    edge_id: str
+    status: str                        # reached | skipped | not_reached
+    run_s: float
+    pause_s: float
+    expected_s: float
+    duration_ok: bool | None           # None for the last reached edge (the log may end inside it) and unreached
+    flags: tuple[str, ...]             # paused, ended_early, overran, live_edit, last_reached
+    channels: Mapping[str, ChannelResidual]
+    states: Mapping[str, StateCheck]
+
+
+@dataclass(frozen=True)
+class Unmodeled:
+    row0: int
+    n_rows: int
+    reason: str
+
+
+@dataclass(frozen=True)
+class Checks:
+    n: float                           # weighted
+    ok: float
+    n_duration: int
+    n_analog: int
+    n_state: int
+
+
+@dataclass(frozen=True)
+class RealizedRecipe:
+    recipe: Mapping[str, str]          # name, content_sha256
+    log: Mapping[str, object]          # source name, sha256
+    tier: str                          # "position"
+    status: str                        # aligned | step_count_mismatch | no_run
+    start_row: int | None
+    end_row: int | None
+    edges: tuple[RealizedEdge, ...]
+    unmodeled: tuple[Unmodeled, ...]
+    checks: Checks
+    completed: bool
+    score: float | None                # weighted agreement fraction
+
+
+def fingerprint(recipe: Recipe) -> str:
+    """Content hash of what a run can reveal: the recipe minus its name and provenance."""
+    obj = recipe_to_obj(recipe)
+    obj.pop("name", None)
+    obj.pop("provenance", None)
+    return hashlib.sha256(json.dumps(obj, sort_keys=True).encode()).hexdigest()
+
+
+def _within(x: float, target: float, abs_: float, rel: float) -> bool:
+    return abs(x - target) <= max(abs_, rel * abs(target))
+
+
+def _run_total_steps(log: RunLog) -> int | None:
+    counts: dict[int, int] = {}
+    for s in log.segments:
+        if s.state in ACTIVE_STATES and s.total_steps:
+            counts[s.total_steps] = counts.get(s.total_steps, 0) + s.n_rows
+    return max(counts.items(), key=lambda kv: kv[1])[0] if counts else None
+
+
+def _dominant(seg: Segment) -> str | None:
+    return seg.dout[0][0] if seg.dout else None
+
+
+def align(log: RunLog, recipe: Recipe, view: SystemView, tol: Tolerances = Tolerances()) -> RealizedRecipe:
+    tick = log.clock.tick_s
+    n_edges = len(recipe.edges)
+    ref_r = frozen_map({"name": recipe.name, "content_sha256": fingerprint(recipe)})
+    ref_l = frozen_map({"name": log.source.name, "sha256": log.source.sha256})
+    segs = list(log.segments[1:] if log.stale_first_row else log.segments)
+    first_run = next((i for i, s in enumerate(segs) if s.state == "RUN"), None)
+    empty = Checks(0, 0, 0, 0, 0)
+    if first_run is None:
+        return RealizedRecipe(ref_r, ref_l, "position", "no_run", None, None, (), (), empty, False, None)
+    segs = segs[first_run:]
+    total = _run_total_steps(log)
+    if total != n_edges:
+        return RealizedRecipe(ref_r, ref_l, "position", "step_count_mismatch", segs[0].row0,
+                              segs[-1].row0 + segs[-1].n_rows - 1, (), (), empty, False, None)
+    # monotone map: (step k, pass 0) -> edge k-1
+    per_edge: dict[int, list[Segment]] = {}
+    unmodeled = []
+    max_step = 0
+    for s in segs:
+        if s.state not in ACTIVE_STATES:
+            if s.state != "IDLE" or s is not segs[-1]:
+                unmodeled.append(Unmodeled(s.row0, s.n_rows, f"tool state {s.state}"))
+            continue
+        if s.loop_pass > 0:
+            unmodeled.append(Unmodeled(s.row0, s.n_rows, "loop pass > 0 (loops are not in format v0)"))
+            continue
+        if s.step < 1 or s.step > n_edges:
+            unmodeled.append(Unmodeled(s.row0, s.n_rows, f"step {s.step} outside the recipe"))
+            continue
+        if s.step < max_step:
+            unmodeled.append(Unmodeled(s.row0, s.n_rows, f"step went back to {s.step} after {max_step}"))
+            continue
+        max_step = s.step
+        per_edge.setdefault(s.step - 1, []).append(s)
+    reached = sorted(k for k, v in per_edge.items() if any(x.state == "RUN" for x in v))
+    last = reached[-1] if reached else -1
+    have_rules = any(view.routes.values())
+    driven = {c.id: c.analog and any((n.setpoints[c.id].value or 0.0) != 0.0 for n in recipe.nodes[1:])
+              for c in recipe.channels}
+    edges = []
+    n_dur = n_an = n_st = 0
+    wn = wok = 0.0
+    prev_dom = None
+    prev_states = None
+    for k, e in enumerate(recipe.edges):
+        node = recipe.nodes[k + 1]
+        expected_s = e.terminate.seconds
+        ss = per_edge.get(k, [])
+        runs = [s for s in ss if s.state == "RUN"]
+        pauses = [s for s in ss if s.state == "PAUSE"]
+        status = "reached" if runs else ("skipped" if k < last else "not_reached")
+        run_s = sum(s.n_rows for s in runs) * tick
+        pause_s = sum(s.n_rows for s in pauses) * tick
+        flags = []
+        if pauses:
+            flags.append("paused")
+        dur_ok = None
+        if status == "reached" and k != last:
+            exp_t = expected_s / tick
+            got_t = sum(s.n_rows for s in runs)
+            dur_ok = _within(got_t, exp_t, tol.duration_ticks, tol.duration_rel)
+            if not dur_ok:
+                flags.append("ended_early" if got_t < exp_t else "overran")
+            n_dur += 1
+            wn += 1
+            wok += dur_ok
+        if k == last:
+            flags.append("last_reached")
+        chans = {}
+        states = {}
+        if runs:
+            longest = max(runs, key=lambda s: s.n_rows)
+            for c in recipe.channels:
+                if not c.analog:
+                    continue
+                target = node.setpoints[c.id].value
+                b = view.echo.get(c.id)
+                rbb = view.readback.get(c.id)
+                rb = None
+                if rbb and rbb.column_key in longest.readback:
+                    r_ = longest.readback[rbb.column_key]
+                    rb = frozen_map({"mean": r_.mean * rbb.scale, "std": r_.std * rbb.scale,
+                                     "last": r_.last * rbb.scale})
+                if not b or b.column_key not in longest.echo:
+                    chans[c.id] = ChannelResidual(target, None, None, None, None, None, "unchecked", False,
+                                                  driven[c.id], rb)
+                    continue
+                st = longest.echo[b.column_key]
+                entry = runs[0].echo[b.column_key].first * b.scale
+                exit_ = runs[-1].echo[b.column_key].last * b.scale
+                linear = edge_profile(e, c.id) == PROFILE_LINEAR
+                realized = exit_ if linear else st.mode * b.scale
+                ok = _within(realized, target, tol.analog_abs, tol.analog_rel)
+                live = False
+                if not linear and st.max != st.min and st.mode_fraction < 1 - 1.0 / max(longest.n_rows, 1) and \
+                        not _within(st.max * b.scale, st.min * b.scale, tol.analog_abs, tol.analog_rel):
+                    live = True
+                if linear and not ok and dur_ok:
+                    live = True
+                if live and "live_edit" not in flags:
+                    flags.append("live_edit")
+                chans[c.id] = ChannelResidual(target, realized, entry, exit_, realized - target, ok,
+                                              "ramp_last" if linear else "hold_mode", live, driven[c.id], rb)
+                if driven[c.id]:
+                    n_an += 1
+                    wn += 1
+                    wok += ok
+            # discrete states through route rules
+            for ch_id, rules in view.routes.items():
+                if ch_id not in node.setpoints:
+                    continue
+                want_state = node.setpoints[ch_id].state
+                for rule in rules:
+                    fr_rows = 0.0
+                    tot = 0
+                    unknown = False
+                    for s in runs:
+                        f = pattern_fraction(s, log.dout_keys, rule.all_on, rule.all_off)
+                        if f is None:
+                            unknown = True
+                            break
+                        if rule.guard:
+                            g = s.readback.get(rule.guard[0])
+                            if g is None or g.mean < rule.guard[1]:
+                                f = 0.0
+                        fr_rows += f * s.n_rows
+                        tot += s.n_rows
+                    key = f"{ch_id}={rule.state}"
+                    if unknown or not tot:
+                        states[key] = StateCheck(want_state, None, None, "unchecked")
+                        continue
+                    frac = fr_rows / tot
+                    expect_on = want_state == rule.state
+                    agree = frac if expect_on else 1.0 - frac
+                    ok = (frac >= 0.5) == expect_on
+                    states[key] = StateCheck(want_state, round(agree, 4), ok, "route_rule")
+                    n_st += 1
+                    wn += tol.state_weight
+                    wok += tol.state_weight * ok
+            # without rules: the recipe's state vector changes iff the dominant output pattern changes
+            dom = _dominant(longest)
+            st_vec = tuple(sorted((cid, sp.state) for cid, sp in node.setpoints.items() if sp.state is not None))
+            if not have_rules and prev_dom is not None and dom is not None:
+                ok = (st_vec != prev_states) == (dom != prev_dom)
+                states["transition"] = StateCheck(None, None, ok, "transition")
+                n_st += 1
+                wn += 1
+                wok += ok
+            prev_dom, prev_states = dom, st_vec
+        edges.append(RealizedEdge(e.id, status, round(run_s, 3), round(pause_s, 3), expected_s, dur_ok, tuple(flags),
+                                  frozen_map(chans), frozen_map(states)))
+    end = segs[-1].row0 + segs[-1].n_rows - 1
+    completed = last == n_edges - 1
+    return RealizedRecipe(ref_r, ref_l, "position", "aligned", segs[0].row0, end, tuple(edges), tuple(unmodeled),
+                          Checks(wn, wok, n_dur, n_an, n_st), completed, round(wok / wn, 4) if wn else None)
+
+
+# ---------------------------------------------------------------- match
+@dataclass(frozen=True)
+class Candidate:
+    fingerprint: str
+    names: tuple[str, ...]
+    score: float | None
+    checks: float
+    status: str                        # the align status
+
+
+@dataclass(frozen=True)
+class MatchResult:
+    status: str                        # identified | ambiguous | probable | insufficient | none
+    best: tuple[str, ...]              # names in the best group (copies)
+    score: float | None
+    checks: float
+    margin: float | None
+    rivals: tuple[Candidate, ...]
+    differs_in: tuple[str, ...]        # "edge e3: CH (value|state)" where tied groups differ
+    realized: RealizedRecipe | None = field(default=None, compare=False)
+
+
+def _differs(a: Recipe, b: Recipe) -> list[str]:
+    out = []
+    for k, (na, nb) in enumerate(zip(a.nodes[1:], b.nodes[1:])):
+        for cid, sa in na.setpoints.items():
+            sb = nb.setpoints.get(cid)
+            if sb is None:
+                continue
+            if sa.value != sb.value:
+                out.append(f"edge {a.edges[k].id}: {cid} value")
+            if sa.state != sb.state:
+                out.append(f"edge {a.edges[k].id}: {cid} state")
+    return out
+
+
+def match(log: RunLog, candidates: Sequence[Recipe], view: SystemView, tol: Tolerances = Tolerances()
+          ) -> MatchResult:
+    groups: dict[str, list[Recipe]] = {}
+    for r in candidates:
+        groups.setdefault(fingerprint(r), []).append(r)
+    total = _run_total_steps(log)
+    scored = []
+    for fp, rs in groups.items():
+        if len(rs[0].edges) != total:
+            continue
+        rr = align(log, rs[0], view, tol)
+        if rr.status != "aligned" or rr.score is None:
+            continue
+        scored.append((rr.score, rr.checks.n, fp, rs, rr))
+    if not scored:
+        return MatchResult("none", (), None, 0, None, (), ())
+    scored.sort(key=lambda x: (-x[0], -x[1]))
+    s0, n0, fp0, rs0, rr0 = scored[0]
+    nxt = scored[1][0] if len(scored) > 1 else None
+    margin = None if nxt is None else round(s0 - nxt, 4)
+    rivals = tuple(Candidate(fp, tuple(r.name for r in rs), sc, n, "aligned") for sc, n, fp, rs, _ in scored[1:6])
+    tied = [x for x in scored[1:] if x[0] >= s0 - tol.identify_margin]
+    differs = []
+    for _, _, _, rs, _ in tied:
+        differs += _differs(rs0[0], rs[0])
+    if n0 < tol.min_checks:
+        status = "insufficient"
+    elif s0 >= tol.identify_score and not tied:
+        status = "identified"
+    elif s0 >= tol.identify_score:
+        status = "ambiguous"
+    elif s0 >= tol.probable_score:
+        status = "probable"
+    else:
+        status = "none"
+    return MatchResult(status, tuple(r.name for r in rs0), s0, n0, margin, rivals, tuple(sorted(set(differs))), rr0)
+
+
+# ---------------------------------------------------------------- JSON
+def _plain(x):
+    if hasattr(x, "__dataclass_fields__"):
+        return {k: _plain(getattr(x, k)) for k in x.__dataclass_fields__}
+    if isinstance(x, Mapping):
+        return {k: _plain(v) for k, v in x.items()}
+    if isinstance(x, (tuple, list)):
+        return [_plain(v) for v in x]
+    return x
+
+
+def to_obj(x) -> dict:
+    """RealizedRecipe / MatchResult -> JSON-able dict (format 'mrlr-realized' v0 for a RealizedRecipe)."""
+    obj = _plain(x)
+    if isinstance(x, RealizedRecipe):
+        obj = {"format": "mrlr-realized", "version": 0, **obj}
+    return obj
