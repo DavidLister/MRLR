@@ -41,6 +41,9 @@ Positions are proposals for Spec 00/01, for critique.
 - **Vendor counters need checking, not assuming.** One tool's loop counter is 1-based inside a loop and 0 outside;
   read as 0-based, every loop's first pass was thrown away and looped steps looked skipped. Each vendor field an
   importer interprets deserves one test against a real log.
+- **Loops can live outside the recipe file.** A recipe file can record 0 loops while the log shows steps
+  repeated (loop flag, count and counter). The RealizedRecipe must carry repeats per edge from
+  the log; `compile`'s unrolling only helps when the recipe declares its loops.
 - **Edits happen while paused.** Operators change setpoints during PAUSE segments, so live-edit detection must look
   across all segments of a step, and a ramp that consistently reaches another value than the recipe's is a
   different finding (`recipe_mismatch`) from a mid-step edit.

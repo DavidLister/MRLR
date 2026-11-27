@@ -330,3 +330,23 @@ class TestRedTeamFixes(unittest.TestCase):
         a = match(log, [self.r, r2], self.view, LOOSE)
         b = match(log, [r2, self.r], self.view, LOOSE)
         self.assertEqual(a.best, b.best)
+
+
+class TestLoops(unittest.TestCase):
+    def test_loop_repeats_attach_to_their_edges(self):
+        r = recipe()
+        rows = rows_for(r)
+        # repeat edges 1-2 twice more after the first pass (loop passes 1 and 2), as the log shows a loop
+        body = [x for x in rows if x.step in (2, 3)]
+        out = []
+        for x in rows:
+            out.append(x)
+            if x is [y for y in rows if y.step == 3][-1]:
+                for p in (1, 2):
+                    out += [replace(y, loop_pass=p) for y in body]
+        rr = align(runlog(out), r, resolve(system(), None))
+        self.assertEqual(rr.edges[1].repeats, 2)
+        self.assertEqual(rr.edges[2].repeats, 2)
+        self.assertIn("looped", rr.edges[1].flags)
+        self.assertEqual(rr.unmodeled, ())
+        self.assertEqual(rr.score, 1.0)

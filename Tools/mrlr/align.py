@@ -78,9 +78,11 @@ class RealizedEdge:
     pause_s: float
     expected_s: float
     duration_ok: bool | None           # None for the last reached edge (the log may end inside it) and unreached
-    flags: tuple[str, ...]             # paused, ended_early, overran, live_edit, last_reached
+    flags: tuple[str, ...]             # paused, ended_early, overran, live_edit, recipe_mismatch, looped, last_reached
     channels: Mapping[str, ChannelResidual]
     states: Mapping[str, StateCheck]
+    repeats: int = 0                   # extra loop passes over this edge (loops can live outside the recipe file)
+    repeat_s: float = 0.0              # RUN seconds of those passes
 
 
 @dataclass(frozen=True)
@@ -158,6 +160,7 @@ def align(log: RunLog, recipe: Recipe, view: SystemView, tol: Tolerances = Toler
                               segs[-1].row0 + segs[-1].n_rows - 1, (), (), empty, False, None)
     # monotone map: (step k, pass 0) -> edge k-1
     per_edge: dict[int, list[Segment]] = {}
+    repeats: dict[int, list[Segment]] = {}
     unmodeled = []
     max_step = 0
     for s in segs:
@@ -166,8 +169,13 @@ def align(log: RunLog, recipe: Recipe, view: SystemView, tol: Tolerances = Toler
                 unmodeled.append(Unmodeled(s.row0, s.n_rows, f"tool state {s.state}"))
             continue
         if s.loop_pass > 0:
-            unmodeled.append(Unmodeled(s.row0, s.n_rows, f"loop repeat (pass {s.loop_pass + 1}) of step {s.step}: "
-                                       "loops are not in format v0; the first pass is aligned"))
+            # a loop repeat: on one tool the loop is configured outside the recipe file (which says 0 loops) and only
+            # the log shows it, so repeats attach to the edge they repeat
+            if 1 <= s.step <= n_edges and s.step <= max_step:
+                repeats.setdefault(s.step - 1, []).append(s)
+            else:
+                unmodeled.append(Unmodeled(s.row0, s.n_rows, f"loop pass {s.loop_pass + 1} at step {s.step} "
+                                           "before its first pass"))
             continue
         if s.step < 1 or s.step > n_edges:
             unmodeled.append(Unmodeled(s.row0, s.n_rows, f"step {s.step} outside the recipe"))
@@ -327,8 +335,13 @@ def align(log: RunLog, recipe: Recipe, view: SystemView, tol: Tolerances = Toler
                 wn += 1
                 wok += ok
             prev_dom, prev_states = dom, st_vec
+        rep = [x for x in repeats.get(k, []) if x.state == "RUN"]
+        n_rep = len({x.loop_pass for x in rep})
+        if n_rep and "looped" not in flags:
+            flags.append("looped")
         edges.append(RealizedEdge(e.id, status, round(run_s, 3), round(pause_s, 3), expected_s, dur_ok, tuple(flags),
-                                  frozen_map(chans), frozen_map(states)))
+                                  frozen_map(chans), frozen_map(states), n_rep,
+                                  round(sum(x.n_rows for x in rep) * tick, 3)))
     end = segs[-1].row0 + segs[-1].n_rows - 1
     completed = last == n_edges - 1
     return RealizedRecipe(ref_r, ref_l, "position", "aligned", segs[0].row0, end, tuple(edges), tuple(unmodeled),

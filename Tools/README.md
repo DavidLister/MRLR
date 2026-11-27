@@ -77,8 +77,9 @@ python3 -m mrlr match run.json a.json b.json c.json --system sys.json --json
   dates, provenance) and `routes` (channel state → discrete outputs all on / all off, optional readback guard,
   validity dates). `resolve` picks what's valid on a day; overlapping bindings are an error.
 - **align** (tier 1, position channel): run = first RUN segment onwards (a one-row log is `no_run`); step k → edge
-  k-1, monotone; backwards steps, loop repeats (passes after the first; the vendor counter is 1-based) and steps
-  beyond the recipe are `unmodeled`, never fitted. `live_edit` = a held setpoint that moved within the step (also
+  k-1, monotone; loop repeats (passes after the first; the vendor counter is 1-based) attach to the edges they
+  repeat (`repeats`, `repeat_s`, flag `looped`): on one tool loops are set outside the recipe file, which says 0
+  loops, so only the log knows them. Backwards steps outside a loop and steps beyond the recipe are `unmodeled`. `live_edit` = a held setpoint that moved within the step (also
   across pauses); `recipe_mismatch` = a ramp that consistently reached another value than the recipe's. On the last,
   partly run edge a ramp is checked against where it should be by then. Route rules naming columns the log lacks are
   `unchecked`, with a warning. Per edge: status
