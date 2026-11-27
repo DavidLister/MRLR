@@ -38,6 +38,18 @@ Positions are proposals for Spec 00/01, for critique.
   the chamber is open, summed × tick. Moles need the bubbler model (Spec 01 §4); the route needs plumbing paths
   (Spec 01 §2).
 
+- **Vendor counters need checking, not assuming.** One tool's loop counter is 1-based inside a loop and 0 outside;
+  read as 0-based, every loop's first pass was thrown away and looped steps looked skipped. Each vendor field an
+  importer interprets deserves one test against a real log.
+- **Edits happen while paused.** Operators change setpoints during PAUSE segments, so live-edit detection must look
+  across all segments of a step, and a ramp that consistently reaches another value than the recipe's is a
+  different finding (`recipe_mismatch`) from a mid-step edit.
+- **The last step of an aborted run is partial:** check a ramp against where it should be by then, or an aborted run
+  can never match its own recipe.
+- **A one-row log is not a run** (the logger's previous state), and ties must never depend on input order.
+- **One decisive check can separate two candidates** whose overall scores are within the margin (a 30 s step vs a
+  300 s step); compare candidates pairwise, not only by total score.
+
 ## SystemDefinition epochs
 
 - **Channel meaning is per epoch.** Over the years channels were added to the configuration (recipe channel count
