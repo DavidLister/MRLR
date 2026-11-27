@@ -59,4 +59,6 @@ behaviour.
 - **Want:** optional provenance keys in format v0: `source_mtime`, `source_sha256`, and on a realized run,
   `recipe_version_evidence` (`snapshot` | `content_match` | `mtime_before_start`).
 - **Priority:** nice-to-have
-- **Status:** open
+- **Status:** open. Data note (2026-11-27): a snapshot of the recipe taken at run start can be the only
+  record of what ran (the file may never have been kept), and can show a run loading another run's file; such a
+  snapshot is the strongest `recipe_version_evidence`, so `snapshot` should rank first.
