@@ -73,9 +73,10 @@ python3 -m mrlr match run.json a.json b.json c.json --system sys.json --json
   last) and a histogram of discrete-output bit patterns (a route is an AND of bits; fractions can't rebuild it).
   Raw log units; row index is the time base (`clock.tick_s`); stamps as recorded. `stale_first_row` flags a first
   row that is the previous run's state.
-- **SystemDefinition** (`mrlr-system` v0): `bindings` (channel → log column, role echo/readback, scale, validity
+- **SystemDefinition** (`mrlr-system` v0), the **tool profile** (see `ADDING_A_TOOL.md`): `bindings` (channel → log column, role echo/readback, scale, validity
   dates, provenance) and `routes` (channel state → discrete outputs all on / all off, optional readback guard,
-  validity dates). `resolve` picks what's valid on a day; overlapping bindings are an error.
+  validity dates), optional `tolerances` (overrides of `align.Tolerances`) and `validation` (`status`, `evidence`).
+  `resolve` picks what's valid on a day; overlapping bindings are an error. Decoding is strict.
 - **align** (tier 1, position channel): run = first RUN segment onwards (a one-row log is `no_run`); step k → edge
   k-1, monotone; loop repeats (passes after the first; the vendor counter is 1-based) attach to the edges they
   repeat (`repeats`, `repeat_s`, flag `looped`): on one tool loops are set outside the recipe file, which says 0

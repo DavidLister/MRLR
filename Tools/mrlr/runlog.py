@@ -233,9 +233,17 @@ def runlog_to_obj(log: RunLog) -> dict:
                             "readback": ["mean", "std", "min", "max", "first", "last"]}}
 
 
+_TOP_KEYS = {"format", "version", "source", "clock", "integrity", "stale_first_row", "columns", "segments",
+             "_stat_order"}
+
+
 def runlog_from_obj(obj) -> RunLog:
+    """Strict, like recipe decoding: unknown keys are errors."""
     if obj.get("format") != FORMAT or obj.get("version") != FORMAT_VERSION:
         raise ValueError(f"not a {FORMAT} v{FORMAT_VERSION} document")
+    extra = set(obj) - _TOP_KEYS
+    if extra:
+        raise ValueError(f"unknown keys in {FORMAT}: {sorted(extra)}")
     so, cl, it, co = obj["source"], obj["clock"], obj["integrity"], obj["columns"]
     segs = tuple(Segment(s["seq"], s["row0"], s["n_rows"], s["step"], s["total_steps"], s["loop_pass"], s["state"],
                          s["stamp_first"], s["stamp_last"],

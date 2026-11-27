@@ -52,9 +52,15 @@ class RouteRule:
 
 @dataclass(frozen=True)
 class SystemDefinition:
+    """A tool profile: what `align`/`match` need to know about one tool. Everything tool-specific lives here (or in
+    its importer), never in the core: bindings, route rules, and the matching tolerances tuned for this tool, with a
+    `validation` note saying on what evidence (`unvalidated` until checked on that tool's runs)."""
+
     name: str
     bindings: tuple[LogBinding, ...]
     routes: tuple[RouteRule, ...]
+    tolerances: Mapping[str, float] | None = None     # overrides of align.Tolerances fields
+    validation: Mapping[str, str] | None = None       # {"status": "unvalidated" | "validated", "evidence": ...}
 
 
 @dataclass(frozen=True)
@@ -127,7 +133,24 @@ def system_from_obj(obj) -> SystemDefinition:
         rs.append(RouteRule(r["channel"], r["state"], tuple(r.get("all_on", ())), tuple(r.get("all_off", ())),
                             (g["column"], float(g["min"])) if g else None, _date(r.get("from")), _date(r.get("to")),
                             r.get("provenance", "inferred")))
-    return SystemDefinition(obj.get("name", ""), tuple(bs), tuple(rs))
+    known = {"format", "version", "name", "bindings", "routes", "tolerances", "validation"}
+    extra = set(obj) - known
+    if extra:
+        raise ValueError(f"unknown keys in {FORMAT}: {sorted(extra)}")
+    tol = obj.get("tolerances")
+    if tol is not None:
+        from .align import Tolerances
+        bad = set(tol) - set(Tolerances.__dataclass_fields__)
+        if bad:
+            raise ValueError(f"unknown tolerances: {sorted(bad)}")
+    return SystemDefinition(obj.get("name", ""), tuple(bs), tuple(rs), frozen_map(tol.items()) if tol else None,
+                            frozen_map(obj["validation"].items()) if obj.get("validation") else None)
+
+
+def tolerances_of(system: SystemDefinition):
+    """align.Tolerances with this profile's overrides applied."""
+    from .align import Tolerances
+    return Tolerances(**dict(system.tolerances or {}))
 
 
 def system_to_obj(s: SystemDefinition) -> dict:
@@ -140,7 +163,9 @@ def system_to_obj(s: SystemDefinition) -> dict:
                         "all_off": list(r.all_off),
                         "guard": {"column": r.guard[0], "min": r.guard[1]} if r.guard else None,
                         "from": iso(r.valid_from), "to": iso(r.valid_to), "provenance": r.provenance}
-                       for r in s.routes]}
+                       for r in s.routes],
+            "tolerances": dict(s.tolerances) if s.tolerances else None,
+            "validation": dict(s.validation) if s.validation else {"status": "unvalidated"}}
 
 
 def loads(text: str) -> SystemDefinition:
@@ -149,4 +174,5 @@ def loads(text: str) -> SystemDefinition:
 
 def merge(base: SystemDefinition, bindings: Sequence[LogBinding] = (), routes: Sequence[RouteRule] = ()
           ) -> SystemDefinition:
-    return SystemDefinition(base.name, base.bindings + tuple(bindings), base.routes + tuple(routes))
+    return SystemDefinition(base.name, base.bindings + tuple(bindings), base.routes + tuple(routes), base.tolerances,
+                            base.validation)

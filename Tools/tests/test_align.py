@@ -350,3 +350,174 @@ class TestLoops(unittest.TestCase):
         self.assertIn("looped", rr.edges[1].flags)
         self.assertEqual(rr.unmodeled, ())
         self.assertEqual(rr.score, 1.0)
+
+
+class TestProfiles(unittest.TestCase):
+    def test_profile_tolerances_reach_match_through_the_cli(self):
+        import json
+        from mrlr import cli, codec
+        from mrlr.runlog import runlog_to_obj
+        from mrlr.system import system_to_obj
+        r = recipe()
+        sysobj = system_to_obj(system())
+        sysobj["tolerances"] = {"min_checks": 10}
+        sysobj["validation"] = {"status": "validated", "evidence": "synthetic test"}
+        inputs = {"r.json": codec.dumps(r).encode(), "run.json": json.dumps(runlog_to_obj(runlog(rows_for(r)))).encode(),
+                  "sys.json": json.dumps(sysobj).encode()}
+        out = cli.run(cli.build_parser().parse_args(["match", "run.json", "r.json", "--system", "sys.json"]), inputs)
+        self.assertIn("identified", out.stdout)      # default min_checks (60) would say 'insufficient'
+        sysobj["tolerances"] = {"no_such_knob": 1}
+        inputs["sys.json"] = json.dumps(sysobj).encode()
+        out = cli.run(cli.build_parser().parse_args(["match", "run.json", "r.json", "--system", "sys.json"]), inputs)
+        self.assertEqual(out.code, 2)
+
+    def test_runlog_decoding_is_strict(self):
+        from mrlr.runlog import runlog_from_obj, runlog_to_obj
+        obj = runlog_to_obj(runlog(rows_for(recipe())))
+        obj["surprise"] = 1
+        with self.assertRaises(ValueError):
+            runlog_from_obj(obj)
+
+    def test_damaged_log_exit_code(self):
+        import os
+        import tempfile
+        from mrlr import cli
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "x.csv")
+            with open(p, "w") as fh:
+                self.assertEqual(cli.impure_main(["import-smi-log", log_p, "-o", rl_p]), 0)
+            with open(rl_p, "rb") as fh:
+                rl_bytes = fh.read()
+            inputs = {"r.json": codec.dumps(r).encode(), "run.json": rl_bytes,
+                      "c.cfg": synthetic_smi.cfg_bytes()}
+            args = cli.build_parser().parse_args(["system-from-smi", "--cfg", "c.cfg"])
+            out = cli.run(args, inputs)
+            sysobj = json.loads(out.writes[0][1])
+            sysobj["routes"] = [{"channel": "MFC_A", "state": "RUN", "all_on": ["DO1"], "all_off": []}]
+            inputs["sys.json"] = json.dumps(sysobj).encode()
+            args = cli.build_parser().parse_args(["align", "run.json", "r.json", "--system", "sys.json", "--json"])
+            out = cli.run(args, inputs)
+            self.assertEqual(out.code, 0, out.stderr)
+            rr = json.loads(out.stdout)
+            self.assertEqual(rr["format"], "mrlr-realized")
+            self.assertEqual(rr["score"], 1.0)
+            args = cli.build_parser().parse_args(["match", "run.json", "r.json", "--system", "sys.json",
+                                                  "--min-checks", "10"])
+            out = cli.run(args, inputs)
+            self.assertEqual(out.code, 0, out.stdout + out.stderr)
+            self.assertIn("identified", out.stdout)
+
+
+class TestRedTeamFixes(unittest.TestCase):
+    """Cases from the 2026-11-27 red team (synthetic stand-ins)."""
+
+    def setUp(self):
+        self.r = recipe()
+        self.view = resolve(system(), None)
+
+    def test_one_row_log_is_no_run(self):
+        rows = rows_for(self.r)[:1]
+        self.assertEqual(align(runlog(rows), self.r, self.view).status, "no_run")
+
+    def test_loop_counter_is_one_based(self):
+        lay = layout("Date,Time,State,Warning,Alarm,Layer,Total Layer,Loop,Loop Count,Loop Counter,DO1,AI1,AO1")
+        lines = [f"1/2/2026,1:00:0{i} PM,RUN,False,False,2,3,1,3,{c},0,1.0,1\n" for i, c in enumerate((1, 1, 2, 3))]
+        rows = list(iter_rows(lines, lay, Counts()))
+        self.assertEqual([x.loop_pass for x in rows], [0, 0, 1, 2])
+
+    def test_live_edit_while_paused(self):
+        # MFC_B held on edge 2; the operator changes it during a pause
+        rows = rows_for(self.r, pause=(2, 5, 4))
+        out = []
+        seen_pause = False
+        for row in rows:
+            if row.step == 3 and row.state == "PAUSE":
+                seen_pause = True
+            if row.step == 3 and seen_pause:
+                i = ANALOG.index("MFC_B")
+                row = replace(row, echo=row.echo[:i] + (2300.0,) + row.echo[i + 1:])
+            out.append(row)
+        rr = align(runlog(out), self.r, self.view)
+        self.assertTrue(rr.edges[2].channels["MFC_B"].live_edit)
+        self.assertAlmostEqual(rr.edges[2].channels["MFC_B"].exit, 2300.0)
+
+    def test_partial_last_ramp_is_not_a_miss(self):
+        nominal = [round(e.terminate.seconds / TICK) for e in self.r.edges]
+        rows = rows_for(self.r)
+        cut = 1 + sum(nominal[:1]) + nominal[1] // 2       # half-way through edge 1 (a ramp on TEMP_A)
+        rr = align(runlog(rows[:cut]), self.r, self.view)
+        self.assertTrue(rr.edges[1].channels["TEMP_A"].ok)
+
+    def test_missing_rule_column_is_unchecked_with_warning(self):
+        view = resolve(SystemDefinition("x", bindings_from_smi_cfg(DEFS),
+                                        (RouteRule("MFC_A", "RUN", ("DO9",), (), None, None, None, "inferred"),)),
+                       None)
+        rr = align(runlog(rows_for(self.r)), self.r, view)
+        self.assertTrue(any("DO9" in w for w in rr.warnings))
+        self.assertEqual(rr.score, 1.0)
+
+    def test_match_is_order_independent(self):
+        r2 = replace(self.r, name="zz-copy-with-other-name")
+        log = runlog(rows_for(self.r))
+        a = match(log, [self.r, r2], self.view, LOOSE)
+        b = match(log, [r2, self.r], self.view, LOOSE)
+        self.assertEqual(a.best, b.best)
+
+
+class TestLoops(unittest.TestCase):
+    def test_loop_repeats_attach_to_their_edges(self):
+        r = recipe()
+        rows = rows_for(r)
+        # repeat edges 1-2 twice more after the first pass (loop passes 1 and 2), as the log shows a loop
+        body = [x for x in rows if x.step in (2, 3)]
+        out = []
+        for x in rows:
+            out.append(x)
+            if x is [y for y in rows if y.step == 3][-1]:
+                for p in (1, 2):
+                    out += [replace(y, loop_pass=p) for y in body]
+        rr = align(runlog(out), r, resolve(system(), None))
+        self.assertEqual(rr.edges[1].repeats, 2)
+        self.assertEqual(rr.edges[2].repeats, 2)
+        self.assertIn("looped", rr.edges[1].flags)
+        self.assertEqual(rr.unmodeled, ())
+        self.assertEqual(rr.score, 1.0)
+
+
+class TestProfiles(unittest.TestCase):
+    def test_profile_tolerances_reach_match_through_the_cli(self):
+        import json
+        from mrlr import cli, codec
+        from mrlr.runlog import runlog_to_obj
+        from mrlr.system import system_to_obj
+        r = recipe()
+        sysobj = system_to_obj(system())
+        sysobj["tolerances"] = {"min_checks": 10}
+        sysobj["validation"] = {"status": "validated", "evidence": "synthetic test"}
+        inputs = {"r.json": codec.dumps(r).encode(), "run.json": json.dumps(runlog_to_obj(runlog(rows_for(r)))).encode(),
+                  "sys.json": json.dumps(sysobj).encode()}
+        out = cli.run(cli.build_parser().parse_args(["match", "run.json", "r.json", "--system", "sys.json"]), inputs)
+        self.assertIn("identified", out.stdout)      # default min_checks (60) would say 'insufficient'
+        sysobj["tolerances"] = {"no_such_knob": 1}
+        inputs["sys.json"] = json.dumps(sysobj).encode()
+        out = cli.run(cli.build_parser().parse_args(["match", "run.json", "r.json", "--system", "sys.json"]), inputs)
+        self.assertEqual(out.code, 2)
+
+    def test_runlog_decoding_is_strict(self):
+        from mrlr.runlog import runlog_from_obj, runlog_to_obj
+        obj = runlog_to_obj(runlog(rows_for(recipe())))
+        obj["surprise"] = 1
+        with self.assertRaises(ValueError):
+            runlog_from_obj(obj)
+
+    def test_damaged_log_exit_code(self):
+        import os
+        import tempfile
+        from mrlr import cli
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "x.csv")
+            with open(p, "w") as fh:
+                fh.write("IPBuilder Datolog File\nDate,Time,State,Warning,Alarm,Layer,Total Layer,Loop,Loop Count,"
+                         "Loop Counter,DO1,AI1,AO1\n1/2/2026,1:00:00 PM,RUN,False,False,1,1,0,0,0,1,1.0,1\n"
+                         "1/2/2026,1:00:01 PM,RUN,False\n")
+            self.assertEqual(cli.impure_main(["import-smi-log", p, "-o", os.path.join(d, "o.json")]), 1)

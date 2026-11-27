@@ -155,13 +155,20 @@ def _view(args, inputs):
     return msystem.resolve(sysdef, day)
 
 
-def _tol(args) -> Tolerances:
-    return Tolerances(min_checks=args.min_checks) if getattr(args, "min_checks", None) is not None else Tolerances()
+def _tol(args, inputs=None) -> Tolerances:
+    """The profile's tolerances (if --system has any), then --min-checks on top."""
+    import dataclasses
+    tol = Tolerances()
+    if getattr(args, "system", None) and inputs is not None:
+        tol = msystem.tolerances_of(msystem.loads(_text(inputs, args.system)))
+    if getattr(args, "min_checks", None) is not None:
+        tol = dataclasses.replace(tol, min_checks=args.min_checks)
+    return tol
 
 
 def cmd_align(args, inputs) -> Outcome:
     r = _load(inputs, args.recipe)
-    rr = align_run(_load_runlog(inputs, args.runlog), r, _view(args, inputs), _tol(args))
+    rr = align_run(_load_runlog(inputs, args.runlog), r, _view(args, inputs), _tol(args, inputs))
     if args.json:
         return Outcome(EXIT_OK if rr.status == "aligned" else EXIT_FAIL, stdout=_json(to_obj(rr)))
     lines = ["%s: %s, score %s, checks %d (duration %d, analog %d, state %d), completed %s, unmodeled %d"
@@ -179,7 +186,7 @@ def cmd_align(args, inputs) -> Outcome:
 def cmd_match(args, inputs) -> Outcome:
     log = _load_runlog(inputs, args.runlog)
     recipes = [_load(inputs, p) for p in args.recipes]
-    res = match_run(log, recipes, _view(args, inputs), _tol(args))
+    res = match_run(log, recipes, _view(args, inputs), _tol(args, inputs))
     obj = to_obj(res)
     obj.pop("realized", None)
     if args.json:
@@ -209,7 +216,14 @@ def impure_cmd_import_smi_log(args) -> Outcome:
         log = impure_read_smi_log(args.log, hash_file=not args.no_hash)
     except (ValueError, OSError) as exc:
         return Outcome(EXIT_USAGE, stderr="mrlr: %s: %s\n" % (args.log, exc))
-    return _output(_json(runlog_to_obj(log)), args)
+    out = _output(_json(runlog_to_obj(log)), args)
+    it = log.integrity
+    if it.bad_rows or it.nul_lines or it.truncated:
+        # the RunLog is written, but the exit code says the log was damaged (red team 2026-11-27)
+        return Outcome(EXIT_FAIL, writes=out.writes,
+                       stderr="mrlr: %s: %d malformed rows, %d NUL lines, truncated=%s (written; check the log)\n"
+                       % (args.log, it.bad_rows, it.nul_lines, it.truncated))
+    return out
 
 
 def cmd_validate(args, inputs) -> Outcome:
