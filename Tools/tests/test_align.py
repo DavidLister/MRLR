@@ -227,3 +227,50 @@ class TestSystem(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCliAlign(unittest.TestCase):
+    """End to end through the CLI: a synthetic datalog CSV -> RunLog -> align / match."""
+
+    def test_import_align_match(self):
+        import json
+        import os
+        import tempfile
+        from mrlr import cli, codec
+        r = recipe()
+        rows = rows_for(r)
+        with tempfile.TemporaryDirectory() as d:
+            # synthetic datalog in the vendor's column layout (AO/AI/DO keyed by number)
+            n_ai = len(ECHO)
+            header = ["Date", "Time", "State", "Warning", "Alarm", "Layer", "Total Layer", "Loop", "Loop Count",
+                      "Loop Counter"] + list(DOUT) + [k.replace("AO", "AI") for k in ECHO] + list(ECHO)
+            lines = ["IPBuilder Datolog File", "Version 1.0", ",".join(header)]
+            for i, row in enumerate(rows):
+                lines.append(",".join(["1/2/2026", f"1:{i // 60:02d}:{i % 60:02d} PM", row.state, "False", "False",
+                                       str(row.step), str(row.total_steps), "0", "0", str(row.loop_pass)]
+                                      + list(row.dout) + [f"{v}" for v in row.readback] + [f"{v}" for v in row.echo]))
+            log_p = os.path.join(d, "run.csv")
+            with open(log_p, "w") as fh:
+                fh.write("\n".join(lines) + "\n")
+            rl_p = os.path.join(d, "run.json")
+            self.assertEqual(cli.impure_main(["import-smi-log", log_p, "-o", rl_p]), 0)
+            with open(rl_p, "rb") as fh:
+                rl_bytes = fh.read()
+            inputs = {"r.json": codec.dumps(r).encode(), "run.json": rl_bytes,
+                      "c.cfg": synthetic_smi.cfg_bytes()}
+            args = cli.build_parser().parse_args(["system-from-smi", "--cfg", "c.cfg"])
+            out = cli.run(args, inputs)
+            sysobj = json.loads(out.writes[0][1])
+            sysobj["routes"] = [{"channel": "MFC_A", "state": "RUN", "all_on": ["DO1"], "all_off": []}]
+            inputs["sys.json"] = json.dumps(sysobj).encode()
+            args = cli.build_parser().parse_args(["align", "r.json", "run.json", "--system", "sys.json", "--json"])
+            out = cli.run(args, inputs)
+            self.assertEqual(out.code, 0, out.stderr)
+            rr = json.loads(out.stdout)
+            self.assertEqual(rr["format"], "mrlr-realized")
+            self.assertEqual(rr["score"], 1.0)
+            args = cli.build_parser().parse_args(["match", "run.json", "r.json", "--system", "sys.json",
+                                                  "--min-checks", "10"])
+            out = cli.run(args, inputs)
+            self.assertEqual(out.code, 0, out.stdout + out.stderr)
+            self.assertIn("identified", out.stdout)

@@ -20,7 +20,9 @@ import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from . import __version__, codec, edit, validate
+from . import __version__, codec, edit, system as msystem, validate
+from .align import Tolerances, align as align_run, match as match_run, to_obj
+from .runlog import runlog_from_obj, runlog_to_obj
 from .convert_smi import smi_to_recipe
 from .diff import diff
 from .model import Recipe, edge_profile
@@ -129,6 +131,85 @@ def cmd_import_smi(args, inputs) -> Outcome:
     err = "".join("mrlr: %s\n" % validate.format_issue(i) for i in issues)
     return Outcome(EXIT_FAIL if validate.errors(issues) else EXIT_OK,
                    stderr=err, writes=out.writes)
+
+
+def _load_runlog(inputs, path):
+    try:
+        return runlog_from_obj(json.loads(_text(inputs, path)))
+    except (ValueError, KeyError, TypeError) as exc:
+        raise UsageError("%s: not a RunLog v0 (%s)" % (path, exc)) from None
+
+
+def _view(args, inputs):
+    import datetime as _dt
+    sysdef = msystem.EMPTY
+    if args.system:
+        try:
+            sysdef = msystem.loads(_text(inputs, args.system))
+        except (ValueError, KeyError) as exc:
+            raise UsageError("%s: %s" % (args.system, exc)) from None
+    try:
+        day = _dt.date.fromisoformat(args.date) if args.date else None
+    except ValueError:
+        raise UsageError("--date must be YYYY-MM-DD") from None
+    return msystem.resolve(sysdef, day)
+
+
+def _tol(args) -> Tolerances:
+    return Tolerances(min_checks=args.min_checks) if getattr(args, "min_checks", None) is not None else Tolerances()
+
+
+def cmd_align(args, inputs) -> Outcome:
+    r = _load(inputs, args.recipe)
+    rr = align_run(_load_runlog(inputs, args.runlog), r, _view(args, inputs), _tol(args))
+    if args.json:
+        return Outcome(EXIT_OK if rr.status == "aligned" else EXIT_FAIL, stdout=_json(to_obj(rr)))
+    lines = ["%s: %s, score %s, checks %d (duration %d, analog %d, state %d), completed %s, unmodeled %d"
+             % (r.name, rr.status, rr.score, rr.checks.n, rr.checks.n_duration, rr.checks.n_analog,
+                rr.checks.n_state, rr.completed, len(rr.unmodeled))]
+    for e in rr.edges:
+        bad = [k for k, c in e.channels.items() if c.ok is False and c.driven]
+        sbad = [k for k, st in e.states.items() if st.ok is False]
+        lines.append("  %-6s %-11s run %7.1f s / %7.1f s%s%s%s" % (
+            e.edge_id, e.status, e.run_s, e.expected_s, ("  " + ",".join(e.flags)) if e.flags else "",
+            ("  off: " + ",".join(bad)) if bad else "", ("  states: " + ",".join(sbad)) if sbad else ""))
+    return Outcome(EXIT_OK if rr.status == "aligned" else EXIT_FAIL, stdout="\n".join(lines) + "\n")
+
+
+def cmd_match(args, inputs) -> Outcome:
+    log = _load_runlog(inputs, args.runlog)
+    recipes = [_load(inputs, p) for p in args.recipes]
+    res = match_run(log, recipes, _view(args, inputs), _tol(args))
+    obj = to_obj(res)
+    obj.pop("realized", None)
+    if args.json:
+        return Outcome(EXIT_OK if res.status == "identified" else EXIT_FAIL, stdout=_json(obj))
+    text = "%s: %s (score %s, checks %s, margin %s)\n" % (", ".join(res.best) or "-", res.status, res.score,
+                                                          res.checks, res.margin)
+    for c in res.rivals:
+        text += "  rival %s: score %s\n" % (", ".join(c.names), c.score)
+    if res.differs_in:
+        text += "  tied recipes differ in: %s\n" % "; ".join(res.differs_in[:10])
+    return Outcome(EXIT_OK if res.status == "identified" else EXIT_FAIL, stdout=text)
+
+
+def cmd_system_from_smi(args, inputs) -> Outcome:
+    try:
+        defs = parse_cfg(inputs[args.cfg])
+    except (ValueError, IndexError) as exc:
+        raise UsageError("SMI parse error: %s" % exc) from None
+    sd = msystem.SystemDefinition(args.name, msystem.bindings_from_smi_cfg(defs), ())
+    return _output(_json(msystem.system_to_obj(sd)), args)
+
+
+def impure_cmd_import_smi_log(args) -> Outcome:
+    """Streaming (a datalog can be GB): the one command that reads its input in the shell, not through `run`."""
+    from .smi_log import impure_read_smi_log
+    try:
+        log = impure_read_smi_log(args.log, hash_file=not args.no_hash)
+    except (ValueError, OSError) as exc:
+        return Outcome(EXIT_USAGE, stderr="mrlr: %s: %s\n" % (args.log, exc))
+    return _output(_json(runlog_to_obj(log)), args)
 
 
 def cmd_validate(args, inputs) -> Outcome:
@@ -493,6 +574,36 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("-i", "--in-place", action="store_true")
     s.set_defaults(func=cmd_fmt, inputs=lambda a: a.files)
 
+    s = sub.add_parser("import-smi-log", help="SMI IPBuilder datalog CSV -> RunLog v0 (segment summaries), streamed")
+    s.add_argument("log", help="datalog .csv")
+    s.add_argument("--no-hash", action="store_true", help="skip the source sha256")
+    out_opts(s, in_place=False)
+    s.set_defaults(func=None, impure=impure_cmd_import_smi_log, inputs=lambda a: [])
+
+    def align_opts(sp):
+        sp.add_argument("--system", metavar="FILE", help="SystemDefinition v0 JSON (bindings, route rules)")
+        sp.add_argument("--date", help="resolve the SystemDefinition for this day (YYYY-MM-DD)")
+        sp.add_argument("--min-checks", type=int, help="checks needed for 'identified' (default 60)")
+        sp.add_argument("--json", action="store_true", help="machine-readable output")
+
+    s = sub.add_parser("align", help="align a RunLog to a recipe (tier 1: position channel)")
+    s.add_argument("recipe")
+    s.add_argument("runlog")
+    align_opts(s)
+    s.set_defaults(func=cmd_align, inputs=lambda a: [a.recipe, a.runlog] + ([a.system] if a.system else []))
+
+    s = sub.add_parser("match", help="which of several recipes a RunLog followed")
+    s.add_argument("runlog")
+    s.add_argument("recipes", nargs="+")
+    align_opts(s)
+    s.set_defaults(func=cmd_match, inputs=lambda a: [a.runlog] + a.recipes + ([a.system] if a.system else []))
+
+    s = sub.add_parser("system-from-smi", help="SystemDefinition v0 with log bindings from an IPBUILDER.CFG")
+    s.add_argument("--cfg", required=True)
+    s.add_argument("--name", default="smi")
+    out_opts(s, in_place=False)
+    s.set_defaults(func=cmd_system_from_smi, inputs=lambda a: [a.cfg])
+
     return p
 
 
@@ -510,6 +621,19 @@ def run(args: argparse.Namespace, inputs: Mapping[str, bytes]) -> Outcome:
 
 def impure_main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if getattr(args, "impure", None):
+        out = args.impure(args)
+        for path, text in out.writes:
+            if path == STDIO:
+                sys.stdout.write(text)
+            else:
+                tmp = path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                os.replace(tmp, path)
+        if out.stderr:
+            sys.stderr.write(out.stderr)
+        return out.code
     requested = list(args.inputs(args))
     paths = list(dict.fromkeys(requested))
     if requested.count(STDIO) > 1:

@@ -40,7 +40,7 @@ behaviour.
   agreement, and state-channel agreement (a source routed to the chamber or not), with counts of checked values and
   a status (`identified` only above a minimum number of checks). JSON output for indexing.
 - **Priority:** important
-- **Status:** open
+- **Status:** done (align-v0: `mrlr match`, `mrlr align`)
 
 ## FR-002: Import a tool log into a RunLog with segmentation
 
@@ -51,7 +51,7 @@ behaviour.
   per-channel summary statistics (mean/min/max/first/last, mode for setpoints) and the time integral, so large logs
   don't have to be loaded whole downstream.
 - **Priority:** important
-- **Status:** open
+- **Status:** done (align-v0: `mrlr import-smi-log`, RunLog v0)
 
 ## FR-003: Recipe provenance fields for version evidence
 

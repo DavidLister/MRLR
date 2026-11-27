@@ -21,6 +21,10 @@ python3 -m unittest            # tests (synthetic data; local/ data if present)
 | `diff`       | structural differences between two recipes (`--json`)            |
 | `edit`       | set values, states, durations, profiles, labels, name             |
 | `fmt`        | canonical formatting (`--check`, `-i`)                            |
+| `import-smi-log` | SMI IPBuilder datalog CSV → RunLog v0 (segment summaries), streamed |
+| `system-from-smi` | SystemDefinition v0 with log bindings from an `IPBUILDER.CFG`     |
+| `align`      | RunLog vs one recipe: per-edge durations, residuals, states, flags (`--json`) |
+| `match`      | which of several recipes a RunLog followed (`identified` / `ambiguous` / `probable` / `insufficient` / `none`) |
 
 `-` reads stdin / writes stdout, so commands pipe:
 
@@ -54,6 +58,34 @@ output (`--json`, CSV) to stdout.
   Linear: from the entry value, reaching the target at edge end.
 - v0 recipes are linear chains: `edges[k]` runs `nodes[k] → nodes[k+1]`.
 - Decoding is strict: unknown keys are errors.
+
+## RunLog v0, SystemDefinition v0, align / match
+
+```
+python3 -m mrlr import-smi-log run.csv -o run.json          # streamed; GB logs are fine
+python3 -m mrlr system-from-smi --cfg IPBUILDER.CFG -o sys.json   # then add route rules by hand
+python3 -m mrlr align r.json run.json --system sys.json --date 2026-01-02
+python3 -m mrlr match run.json a.json b.json c.json --system sys.json --json
+```
+
+- **RunLog** (`mrlr-runlog` v0): segments = maximal runs of rows with constant (step, loop pass, tool state), each
+  with command-echo stats (mode, mode fraction, min, max, first, last), readback stats (mean, std, min, max, first,
+  last) and a histogram of discrete-output bit patterns (a route is an AND of bits; fractions can't rebuild it).
+  Raw log units; row index is the time base (`clock.tick_s`); stamps as recorded. `stale_first_row` flags a first
+  row that is the previous run's state.
+- **SystemDefinition** (`mrlr-system` v0): `bindings` (channel → log column, role echo/readback, scale, validity
+  dates, provenance) and `routes` (channel state → discrete outputs all on / all off, optional readback guard,
+  validity dates). `resolve` picks what's valid on a day; overlapping bindings are an error.
+- **align** (tier 1, position channel): run = first RUN segment onwards; step k → edge k-1, monotone; backwards
+  steps, loop passes > 0 and steps beyond the recipe are `unmodeled`, never fitted. Per edge: status
+  (reached/skipped/not_reached), RUN and PAUSE seconds, duration check, flags (paused, ended_early, overran,
+  live_edit, last_reached), per-channel residuals (held mode for Step, last value for Linear; entry/exit are the
+  logged values: Carried), readback stats, state checks via route rules (or a transition check without rules).
+- **match**: candidates grouped by content fingerprint (copies are one candidate); score = weighted agreement
+  (states ×3); `identified` needs score ≥ 0.97, margin ≥ 0.01 and ≥ 60 checks; fewer checks is `insufficient`;
+  near-ties are `ambiguous` with `differs_in`. Thresholds are parameters (`Tolerances`), empirical from one tool.
+- **route_agreement**: per (rule, period) agreement over many aligned runs: validates route rules and finds
+  epoch boundaries or missing conditions (Brainstorming 03).
 
 Not yet supported (Spec 00): `Carried` values, T2–T4 terminations, loops,
 fork/join, `achieved` predicates, export back to vendor formats.
