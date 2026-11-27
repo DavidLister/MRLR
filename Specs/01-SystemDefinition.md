@@ -48,6 +48,11 @@ Facts about how endpoints relate physically. Each carries its evidence
   a fixed scale — flow vs pressure on one line).
 - Plumbing paths: source → manifold → chamber routes; transport delay τ and
   shared-line coupling are path properties, not device properties.
+- **Route rules** (minimal plumbing fact, v0): a command channel in state X means these discrete outputs are all on
+  and these all off, optionally with a readback guard (a flow readback above a floor). Validate rules by their
+  agreement rate per period across many runs: a rule right in one period and wrong in another marks an epoch
+  boundary; a rule that over-fires everywhere lacks a condition (e.g. a changeover that sends carrier, not reagent,
+  through the same line). *(Added 2026-11-27, align-v0.)*
 
 ## 3. Log bindings
 
@@ -58,6 +63,11 @@ analog inputs = measures, digital outputs = valve states; corr ≥ 0.9998
 across three runs for all varying outputs). A tool's bindings are its own
 configuration and are not published with this spec.
 
+Bindings and route rules carry **validity intervals** (definition epochs) and a provenance (inferred |
+confirmed): channels are added to a tool's configuration over the years, devices are swapped, valves retrofitted.
+Resolving a SystemDefinition for a run uses the run's date at day precision; two bindings for one endpoint valid on
+the same day are an error. *(Added 2026-11-27, align-v0.)*
+
 A tool's **clock model** also lives here: how log timestamps relate to true
 sample time, and how the tool's recipe time unit relates to physical
 seconds. SMI: the controller counts recipe time in ticks it calls seconds;
@@ -65,6 +75,10 @@ one tick is 1.0295 s (measured 2026-11 on two independent clocks; long steps
 1.029–1.031 s), and the log writes one row per tick with timestamps quantized
 to 1 s. Sample index is ground truth, timestamps are evidence, and recipe
 durations are converted ticks × tick length at import (Spec 00 §3).
+
+The clock binding carries an **offset interval**, not a constant: a controller PC can drift by minutes over years
+and be reset; instrument PCs can carry wrong dates and zones. `align` prefers content anchors (position changes)
+over wall clocks. *(Added 2026-11-27, align-v0.)*
 
 Open: is the tick length constant per tool, or does it vary with controller
 load (number of active channels, logging) and need a per-run fit?

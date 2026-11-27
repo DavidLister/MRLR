@@ -81,6 +81,8 @@ Positions taken:
   the tool model (§7) bounds it to an interval for validation. Constraint: a
   `Carried` chain must terminate at a literal value earlier in every path reaching
   the node.
+  In a RealizedRecipe, Carried resolves to the logged entry value; a skipped step or a live edit makes any node's
+  entry Carried for the realized run (break case 14), whether or not the recipe declared it.
 - **`achieved` predicates are on R, setpoints are on S.** "Be at 1050 °C" is a
   readback fact, not a setpoint fact. Edges that wait for a state to be reached
   reference the target node's `achieved` predicates.
@@ -276,6 +278,12 @@ one row per ~1.03 s controller tick, stamped at 1 s resolution, so stamps
 skip a second every ~33 rows; no rows are dropped). Input formats cannot be changed; nothing here is required of
 them.
 
+A RunLog may carry its rows, or **per-segment summaries plus a pointer to the source** (tool logs reach GB size).
+A segment is a maximal run of rows with constant (position, loop pass, tool state); summaries are a pure projection
+of the rows (command-echo and readback statistics, and a histogram of discrete-output patterns, since a route is
+an AND of outputs). A first row holding the previous run's state is flagged, not dropped. *(Added 2026-11-27 on
+branch align-v0, from linking ~800 runs of one tool; Tools `runlog.py`.)*
+
 Fundamental operations are pure projections:
 
 ```
@@ -301,6 +309,20 @@ trajectories, residuals against expectation, and alignment confidence. The
 nominal/real distinction is first-class: nominal recipe (commanded intent) and
 realized recipe (what the tool did) share structure and are compared
 edge-by-edge.
+
+The realized run starts at the first RUN sample; earlier samples (a stale first row, idle before the recipe) are
+outside it. Pauses, skipped edges, live edits and early ends are recorded on the realized edges, and intervals the
+graph cannot explain (a position going backwards, an unexpected loop pass) are `Unmodeled`: recorded, never fitted.
+
+```
+match : RunLog, [CanonicalGraph], SystemDefinition -> MatchResult
+```
+
+`match` chooses the recipe a log followed. Candidates identical in content are one candidate. Identification needs
+a minimum number of checked values (a one- or two-step fragment matches almost any recipe of that length) and must
+compare discrete states, not only analog values: two recipes can be setpoint-identical and differ only in which
+source is routed to the chamber. Near-ties are reported as ambiguous with where the candidates differ.
+*(Added 2026-11-27, align-v0; thresholds in Tools are empirical from one tool.)*
 
 A recipe is a **partial order** on state changes; a total order in wall-clock
 time exists only after the physics supplies durations — estimated (`expect`) or
@@ -364,6 +386,9 @@ Cases chosen to break the model above. Each names what it stresses.
     per segment, and "nominal vs realized" comparison must use the version
     in force at each step. Also: the file on disk after the run may not be
     what ran at the start.
+    Observed: recipe files re-saved after their run (the file on disk no longer matches what ran) and copies saved
+    later from an old recipe. The RealizedRecipe cites the recipe *content hash* and how the version was
+    established: `snapshot` (taken at run start) | `content_match` | `mtime_before_start`.
 14. **Operator skips a step mid-ramp.** The tool jumps to a later step and
     ramps on from the channel's *current* value, not the skipped step's
     target. The node reached has `Carried` values even in a recipe with no
