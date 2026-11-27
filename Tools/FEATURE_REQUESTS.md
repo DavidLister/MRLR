@@ -30,4 +30,33 @@ behaviour.
 
 ## Requests
 
-(none yet)
+## FR-001: Compare a recipe with a tool log, including state channels
+
+- **Task:** decide which of several candidate recipes a run log followed, and whether it followed it, to link runs
+  to recipe versions across years of history.
+- **Tried:** analog setpoint matching per step outside mrlr. Two recipes with identical analog setpoints but
+  different routed sources were indistinguishable; one- or two-step fragments matched almost anything.
+- **Want:** `mrlr match RECIPE.json LOG.json` (or `align`) reporting per step: duration agreement, analog
+  agreement, and state-channel agreement (a source routed to the chamber or not), with counts of checked values and
+  a status (`identified` only above a minimum number of checks). JSON output for indexing.
+- **Priority:** important
+- **Status:** open
+
+## FR-002: Import a tool log into a RunLog with segmentation
+
+- **Task:** feed realized runs to `align`/`match`.
+- **Tried:** nothing in mrlr reads logs yet.
+- **Want:** `mrlr import-smi-log LOG.csv` → RunLog JSON with segments keyed by (step, loop pass, state), the first
+  row flagged when it is the previous run's state, and the realized start at the first RUN row. Per segment:
+  per-channel summary statistics (mean/min/max/first/last, mode for setpoints) and the time integral, so large logs
+  don't have to be loaded whole downstream.
+- **Priority:** important
+- **Status:** open
+
+## FR-003: Recipe provenance fields for version evidence
+
+- **Task:** record which recipe *version* ran when the file was re-saved after the run.
+- **Want:** optional provenance keys in format v0: `source_mtime`, `source_sha256`, and on a realized run,
+  `recipe_version_evidence` (`snapshot` | `content_match` | `mtime_before_start`).
+- **Priority:** nice-to-have
+- **Status:** open
