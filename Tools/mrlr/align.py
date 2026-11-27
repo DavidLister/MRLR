@@ -111,6 +111,7 @@ class RealizedRecipe:
     checks: Checks
     completed: bool
     score: float | None                # weighted agreement fraction
+    warnings: tuple[str, ...] = ()
 
 
 def fingerprint(recipe: Recipe) -> str:
@@ -145,7 +146,9 @@ def align(log: RunLog, recipe: Recipe, view: SystemView, tol: Tolerances = Toler
     segs = list(log.segments[1:] if log.stale_first_row else log.segments)
     first_run = next((i for i, s in enumerate(segs) if s.state == "RUN"), None)
     empty = Checks(0, 0, 0, 0, 0)
-    if first_run is None:
+    if len(log.segments) == 1 and log.segments[0].n_rows <= 1:
+        first_run = None  # a one-row log is the previous run's last state, not a run (red team 2026-11-27)
+    if first_run is None or sum(s.n_rows for s in segs[first_run:] if s.state == "RUN") < 2:
         return RealizedRecipe(ref_r, ref_l, "position", "no_run", None, None, (), (), empty, False, None)
     segs = segs[first_run:]
     total = _run_total_steps(log)
@@ -162,7 +165,8 @@ def align(log: RunLog, recipe: Recipe, view: SystemView, tol: Tolerances = Toler
                 unmodeled.append(Unmodeled(s.row0, s.n_rows, f"tool state {s.state}"))
             continue
         if s.loop_pass > 0:
-            unmodeled.append(Unmodeled(s.row0, s.n_rows, "loop pass > 0 (loops are not in format v0)"))
+            unmodeled.append(Unmodeled(s.row0, s.n_rows, f"loop repeat (pass {s.loop_pass + 1}) of step {s.step}: "
+                                       "loops are not in format v0; the first pass is aligned"))
             continue
         if s.step < 1 or s.step > n_edges:
             unmodeled.append(Unmodeled(s.row0, s.n_rows, f"step {s.step} outside the recipe"))
@@ -172,6 +176,23 @@ def align(log: RunLog, recipe: Recipe, view: SystemView, tol: Tolerances = Toler
             continue
         max_step = s.step
         per_edge.setdefault(s.step - 1, []).append(s)
+    warns = []
+    dkeys = set(log.dout_keys)
+    rkeys = set(log.readback_keys)
+    bad_rules = set()
+    for ch_id, rules in view.routes.items():
+        for rule in rules:
+            missing = [c for c in rule.all_on + rule.all_off if c not in dkeys]
+            if missing:
+                warns.append(f"route rule {ch_id}={rule.state}: log lacks {missing}; unchecked")
+                bad_rules.add(id(rule))
+            if rule.guard and rule.guard[0] not in rkeys:
+                warns.append(f"route rule {ch_id}={rule.state}: guard column {rule.guard[0]} not in the log; unchecked")
+                bad_rules.add(id(rule))
+    for c in recipe.channels:
+        b = view.echo.get(c.id)
+        if c.analog and b and b.column_key not in log.echo_keys:
+            warns.append(f"binding {c.id} -> {b.column_key}: column not in the log")
     reached = sorted(k for k, v in per_edge.items() if any(x.state == "RUN" for x in v))
     last = reached[-1] if reached else -1
     have_rules = any(view.routes.values())
@@ -226,20 +247,34 @@ def align(log: RunLog, recipe: Recipe, view: SystemView, tol: Tolerances = Toler
                                                   driven[c.id], rb)
                     continue
                 st = longest.echo[b.column_key]
+                allseg = sorted(runs + pauses, key=lambda x: x.seq)
                 entry = runs[0].echo[b.column_key].first * b.scale
-                exit_ = runs[-1].echo[b.column_key].last * b.scale
+                exit_ = allseg[-1].echo[b.column_key].last * b.scale
                 linear = edge_profile(e, c.id) == PROFILE_LINEAR
+                tgt = target
+                if linear and k == last and expected_s > 0 and run_s < expected_s:
+                    # the log ends inside this ramp: compare with where the ramp should be by now. The first logged
+                    # value is already one tick into the ramp, so step back one tick along the logged slope.
+                    n_run = sum(x.n_rows for x in runs)
+                    slope = (exit_ - entry) / (n_run - 1) if n_run > 1 else 0.0
+                    start = entry - slope
+                    frac = min(1.0, run_s / expected_s)
+                    tgt = start + (target - start) * frac
                 realized = exit_ if linear else st.mode * b.scale
-                ok = _within(realized, target, tol.analog_abs, tol.analog_rel)
+                ok = _within(realized, tgt, tol.analog_abs, tol.analog_rel)
                 live = False
-                if not linear and st.max != st.min and st.mode_fraction < 1 - 1.0 / max(longest.n_rows, 1) and \
-                        not _within(st.max * b.scale, st.min * b.scale, tol.analog_abs, tol.analog_rel):
-                    live = True
-                if linear and not ok and dur_ok:
-                    live = True
+                if not linear:
+                    # a held setpoint that moves within the edge, in RUN or PAUSE segments (edits while paused)
+                    vals_min = min(x.echo[b.column_key].min for x in allseg) * b.scale
+                    vals_max = max(x.echo[b.column_key].max for x in allseg) * b.scale
+                    spread = not _within(vals_max, vals_min, tol.analog_abs, tol.analog_rel)
+                    # more than one segment (edits across a pause) or more than the first tick off the mode
+                    live = spread and (len(allseg) > 1 or st.mode_fraction < 1 - 1.0 / max(longest.n_rows, 1))
                 if live and "live_edit" not in flags:
                     flags.append("live_edit")
-                chans[c.id] = ChannelResidual(target, realized, entry, exit_, realized - target, ok,
+                if linear and not ok and dur_ok and "recipe_mismatch" not in flags:
+                    flags.append("recipe_mismatch")  # ramped consistently to another value than the recipe's
+                chans[c.id] = ChannelResidual(tgt, realized, entry, exit_, realized - tgt, ok,
                                               "ramp_last" if linear else "hold_mode", live, driven[c.id], rb)
                 if driven[c.id]:
                     n_an += 1
@@ -251,6 +286,10 @@ def align(log: RunLog, recipe: Recipe, view: SystemView, tol: Tolerances = Toler
                     continue
                 want_state = node.setpoints[ch_id].state
                 for rule in rules:
+                    if id(rule) in bad_rules:
+                        states[f"{ch_id}={rule.state}"] = StateCheck(node.setpoints[ch_id].state, None, None,
+                                                                     "unchecked")
+                        continue
                     fr_rows = 0.0
                     tot = 0
                     unknown = False
@@ -292,7 +331,8 @@ def align(log: RunLog, recipe: Recipe, view: SystemView, tol: Tolerances = Toler
     end = segs[-1].row0 + segs[-1].n_rows - 1
     completed = last == n_edges - 1
     return RealizedRecipe(ref_r, ref_l, "position", "aligned", segs[0].row0, end, tuple(edges), tuple(unmodeled),
-                          Checks(wn, wok, n_dur, n_an, n_st), completed, round(wok / wn, 4) if wn else None)
+                          Checks(wn, wok, n_dur, n_an, n_st), completed, round(wok / wn, 4) if wn else None,
+                          tuple(warns))
 
 
 # ---------------------------------------------------------------- match
@@ -318,17 +358,46 @@ class MatchResult:
 
 
 def _differs(a: Recipe, b: Recipe) -> list[str]:
+    """Where two recipes differ: per edge, durations, profiles, setpoint values and states; and channel sets."""
     out = []
-    for k, (na, nb) in enumerate(zip(a.nodes[1:], b.nodes[1:])):
+    ca, cb = {c.id for c in a.channels}, {c.id for c in b.channels}
+    if ca != cb:
+        out.append("channel sets differ: %s" % ", ".join(sorted(ca ^ cb)))
+    for k, (ea, eb) in enumerate(zip(a.edges, b.edges)):
+        if ea.terminate.seconds != eb.terminate.seconds:
+            out.append(f"edge {ea.id}: duration")
+        for cid in sorted(set(ea.profiles) | set(eb.profiles)):
+            if ea.profiles.get(cid) != eb.profiles.get(cid):
+                out.append(f"edge {ea.id}: {cid} profile")
+        na, nb = a.nodes[k + 1], b.nodes[k + 1]
         for cid, sa in na.setpoints.items():
             sb = nb.setpoints.get(cid)
             if sb is None:
                 continue
             if sa.value != sb.value:
-                out.append(f"edge {a.edges[k].id}: {cid} value")
+                out.append(f"edge {ea.id}: {cid} value")
             if sa.state != sb.state:
-                out.append(f"edge {a.edges[k].id}: {cid} state")
+                out.append(f"edge {ea.id}: {cid} state")
     return out
+
+
+def _decisive(ra: RealizedRecipe, rb: RealizedRecipe) -> tuple[int, int]:
+    """(checks only A passes, checks only B passes) over checks both made: one decisive miss separates two recipes
+    even when the overall scores are within the margin (red team: a 30.9 s vs 308.9 s step)."""
+    a_only = b_only = 0
+    for ea, eb in zip(ra.edges, rb.edges):
+        pairs = [(ea.duration_ok, eb.duration_ok)]
+        pairs += [(ea.channels[c].ok, eb.channels[c].ok) for c in ea.channels if c in eb.channels
+                  and ea.channels[c].driven and eb.channels[c].driven]
+        pairs += [(ea.states[k].ok, eb.states[k].ok) for k in ea.states if k in eb.states]
+        for x, y in pairs:
+            if x is None or y is None or x == y:
+                continue
+            if x:
+                a_only += 1
+            else:
+                b_only += 1
+    return a_only, b_only
 
 
 def match(log: RunLog, candidates: Sequence[Recipe], view: SystemView, tol: Tolerances = Tolerances()
@@ -344,15 +413,23 @@ def match(log: RunLog, candidates: Sequence[Recipe], view: SystemView, tol: Tole
         rr = align(log, rs[0], view, tol)
         if rr.status != "aligned" or rr.score is None:
             continue
-        scored.append((rr.score, rr.checks.n, fp, rs, rr))
+        scored.append((rr.score, rr.checks.n, fp, sorted(rs, key=lambda r: r.name), rr))
     if not scored:
         return MatchResult("none", (), None, 0, None, (), ())
-    scored.sort(key=lambda x: (-x[0], -x[1]))
+    scored.sort(key=lambda x: (-x[0], -x[1], x[2]))  # deterministic: input order never decides
     s0, n0, fp0, rs0, rr0 = scored[0]
     nxt = scored[1][0] if len(scored) > 1 else None
     margin = None if nxt is None else round(s0 - nxt, 4)
     rivals = tuple(Candidate(fp, tuple(r.name for r in rs), sc, n, "aligned") for sc, n, fp, rs, _ in scored[1:6])
-    tied = [x for x in scored[1:] if x[0] >= s0 - tol.identify_margin]
+    # near-ties within the margin, unless the leader wins at least one check the rival fails and loses none
+    tied = []
+    for x in scored[1:]:
+        if x[0] < s0 - tol.identify_margin:
+            continue
+        a_only, b_only = _decisive(rr0, x[4])
+        if a_only > 0 and b_only == 0:
+            continue
+        tied.append(x)
     differs = []
     for _, _, _, rs, _ in tied:
         differs += _differs(rs0[0], rs[0])

@@ -64,7 +64,7 @@ output (`--json`, CSV) to stdout.
 ```
 python3 -m mrlr import-smi-log run.csv -o run.json          # streamed; GB logs are fine
 python3 -m mrlr system-from-smi --cfg IPBUILDER.CFG -o sys.json   # then add route rules by hand
-python3 -m mrlr align r.json run.json --system sys.json --date 2026-01-02
+python3 -m mrlr align run.json r.json --system sys.json --date 2026-01-02
 python3 -m mrlr match run.json a.json b.json c.json --system sys.json --json
 ```
 
@@ -76,14 +76,19 @@ python3 -m mrlr match run.json a.json b.json c.json --system sys.json --json
 - **SystemDefinition** (`mrlr-system` v0): `bindings` (channel → log column, role echo/readback, scale, validity
   dates, provenance) and `routes` (channel state → discrete outputs all on / all off, optional readback guard,
   validity dates). `resolve` picks what's valid on a day; overlapping bindings are an error.
-- **align** (tier 1, position channel): run = first RUN segment onwards; step k → edge k-1, monotone; backwards
-  steps, loop passes > 0 and steps beyond the recipe are `unmodeled`, never fitted. Per edge: status
+- **align** (tier 1, position channel): run = first RUN segment onwards (a one-row log is `no_run`); step k → edge
+  k-1, monotone; backwards steps, loop repeats (passes after the first; the vendor counter is 1-based) and steps
+  beyond the recipe are `unmodeled`, never fitted. `live_edit` = a held setpoint that moved within the step (also
+  across pauses); `recipe_mismatch` = a ramp that consistently reached another value than the recipe's. On the last,
+  partly run edge a ramp is checked against where it should be by then. Route rules naming columns the log lacks are
+  `unchecked`, with a warning. Per edge: status
   (reached/skipped/not_reached), RUN and PAUSE seconds, duration check, flags (paused, ended_early, overran,
   live_edit, last_reached), per-channel residuals (held mode for Step, last value for Linear; entry/exit are the
   logged values: Carried), readback stats, state checks via route rules (or a transition check without rules).
 - **match**: candidates grouped by content fingerprint (copies are one candidate); score = weighted agreement
   (states ×3); `identified` needs score ≥ 0.97, margin ≥ 0.01 and ≥ 60 checks; fewer checks is `insufficient`;
-  near-ties are `ambiguous` with `differs_in`. Thresholds are parameters (`Tolerances`), empirical from one tool.
+  near-ties are `ambiguous` with `differs_in` (durations, profiles, values, states, channel sets), unless the leader
+  wins a check the rival fails and loses none; order is deterministic (score, checks, fingerprint). Thresholds are parameters (`Tolerances`), empirical from one tool.
 - **route_agreement**: per (rule, period) agreement over many aligned runs: validates route rules and finds
   epoch boundaries or missing conditions (Brainstorming 03).
 

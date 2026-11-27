@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import math
 import os
 import re
 from collections.abc import Iterable, Iterator
@@ -63,19 +64,23 @@ class Counts:
 
 def iter_rows(lines: Iterable[str], lay: SmiLogLayout, counts: Counts) -> Iterator[LogRow]:
     """Data lines (after the header) -> LogRow. Malformed rows are counted, not raised: a tool log's tail can be cut or
-    zero-filled. `counts` is the one piece of state, owned by the caller."""
+    zero-filled. `counts` is the one piece of state, owned by the caller.
+
+    The vendor's Loop Counter is 1-based inside a loop (1, 2, 3 for three passes) and 0 outside: loop_pass is
+    counter - 1 (red team 2026-11-27: treating it as 0-based discarded every loop's first pass). A second header line
+    is an error (columns could have moved). Non-finite values make the row bad."""
     col = lay.col
     i_loop = col.get("Loop Counter")
-    pending = None
+    last_line = ""
     for line in lines:
+        last_line = line
         if "\x00" in line:
             counts.nul_lines += 1
             line = line.replace("\x00", "")
             if not line.strip():
                 continue
-        if pending is not None:
-            yield pending
-            pending = None
+        if line.startswith("Date,"):
+            raise ValueError("a second header line in the log: columns may have changed; split the file")
         cells = line.rstrip("\r\n").split(",")
         if len(cells) < lay.width:
             counts.bad_rows += 1
@@ -83,16 +88,20 @@ def iter_rows(lines: Iterable[str], lay: SmiLogLayout, counts: Counts) -> Iterat
         try:
             row = LogRow(
                 step=int(cells[col["Layer"]]), total_steps=int(cells[col["Total Layer"]]),
-                loop_pass=int(cells[i_loop]) if i_loop is not None else 0, state=cells[col["State"]].strip(),
+                loop_pass=max(int(cells[i_loop]) - 1, 0) if i_loop is not None else 0,
+                state=cells[col["State"]].strip(),
                 stamp=f"{cells[col['Date']].strip()} {cells[col['Time']].strip()}",
                 echo=tuple(float(cells[i]) for i in lay.echo), readback=tuple(float(cells[i]) for i in lay.readback),
                 dout="".join("1" if cells[i].strip() == "1" else "0" for i in lay.dout))
         except ValueError:
             counts.bad_rows += 1
             continue
-        pending = row
-    if pending is not None:
-        yield pending
+        if not all(math.isfinite(v) for v in row.echo) or not all(math.isfinite(v) for v in row.readback):
+            counts.bad_rows += 1
+            continue
+        yield row
+    if last_line and not last_line.endswith("\n"):
+        counts.truncated = True
 
 
 def impure_read_smi_log(path: str, *, name: str | None = None, hash_file: bool = True) -> RunLog:
@@ -118,4 +127,5 @@ def impure_read_smi_log(path: str, *, name: str | None = None, hash_file: bool =
                                       sha.hexdigest() if sha else None),
                         clock=Clock("tool_pc", SMI_TICK_S, 1.0, None))
     from dataclasses import replace
-    return replace(log, integrity=replace(log.integrity, bad_rows=counts.bad_rows, nul_lines=counts.nul_lines))
+    return replace(log, integrity=replace(log.integrity, bad_rows=counts.bad_rows, nul_lines=counts.nul_lines,
+                                          truncated=counts.truncated))

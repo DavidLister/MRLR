@@ -587,8 +587,8 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--json", action="store_true", help="machine-readable output")
 
     s = sub.add_parser("align", help="align a RunLog to a recipe (tier 1: position channel)")
-    s.add_argument("recipe")
     s.add_argument("runlog")
+    s.add_argument("recipe")
     align_opts(s)
     s.set_defaults(func=cmd_align, inputs=lambda a: [a.recipe, a.runlog] + ([a.system] if a.system else []))
 
