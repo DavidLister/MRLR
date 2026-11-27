@@ -11,7 +11,7 @@ align(log, recipe, view, tol) -> RealizedRecipe
 
 match(log, candidates, view, tol) -> MatchResult
     Candidates are grouped by content fingerprint (identical copies are one candidate with several names), filtered
-    by step count, aligned, and scored as weighted agreement. 'identified' needs score >= 0.97, a margin >= 0.01 over
+    by step count, aligned, and scored as weighted agreement. 'identified' needs score >= 0.99, a margin >= 0.01 over
     the next group and >= 60 checks; fewer checks is 'insufficient' whatever the score. Two candidates that differ
     only in discrete states can't be told apart without route rules: they come back 'ambiguous' with `differs_in`.
 
@@ -42,7 +42,8 @@ class Tolerances:
     analog_rel: float = 0.005
     state_weight: float = 3.0          # a route-rule check counts as 3 analog checks
     min_checks: int = 60
-    identify_score: float = 0.97
+    identify_score: float = 0.99      # 0.97 let near-copies be 'identified' when the true recipe was absent
+                                      # (negative control); 0.99 cuts that sharply for a small loss of true matches
     identify_margin: float = 0.01
     probable_score: float = 0.85
 

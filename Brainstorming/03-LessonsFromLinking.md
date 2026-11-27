@@ -50,6 +50,11 @@ Positions are proposals for Spec 00/01, for critique.
 - **One decisive check can separate two candidates** whose overall scores are within the margin (a 30 s step vs a
   300 s step); compare candidates pairwise, not only by total score.
 
+- **Run a negative control on any matcher:** match each log again with its best candidate removed. The true recipe
+  is often genuinely absent (overwritten, renamed, edited after the run), and near-copies then look like a match.
+  A bar that looks strict can still leave a sizeable share of runs "identified" with
+  the best removed; raising it trades a few true identifications for far fewer false ones. Report the wrongly-confident count, not only agreement.
+
 ## SystemDefinition epochs
 
 - **Channel meaning is per epoch.** Over the years channels were added to the configuration (recipe channel count

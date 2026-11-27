@@ -86,7 +86,7 @@ python3 -m mrlr match run.json a.json b.json c.json --system sys.json --json
   live_edit, last_reached), per-channel residuals (held mode for Step, last value for Linear; entry/exit are the
   logged values: Carried), readback stats, state checks via route rules (or a transition check without rules).
 - **match**: candidates grouped by content fingerprint (copies are one candidate); score = weighted agreement
-  (states ×3); `identified` needs score ≥ 0.97, margin ≥ 0.01 and ≥ 60 checks; fewer checks is `insufficient`;
+  (states ×3); `identified` needs score ≥ 0.99, margin ≥ 0.01 (or pairwise dominance) and ≥ 60 checks; fewer checks is `insufficient`;
   near-ties are `ambiguous` with `differs_in` (durations, profiles, values, states, channel sets), unless the leader
   wins a check the rival fails and loses none; order is deterministic (score, checks, fingerprint). Thresholds are parameters (`Tolerances`), empirical from one tool.
 - **route_agreement**: per (rule, period) agreement over many aligned runs: validates route rules and finds
