@@ -727,7 +727,7 @@ def impure_main(argv: list[str] | None = None) -> int:
                 sys.stdout.write(text)
             else:
                 tmp = path + ".tmp"
-                with open(tmp, "w", encoding="utf-8") as fh:
+                with open(tmp, "w", encoding="utf-8", newline="") as fh:
                     fh.write(text)
                 os.replace(tmp, path)
         if out.stderr:
@@ -758,7 +758,7 @@ def impure_main(argv: list[str] | None = None) -> int:
             sys.stdout.write(text)
         else:
             tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
+            with open(tmp, "w", encoding="utf-8", newline="") as fh:
                 fh.write(text)
             os.replace(tmp, path)
     if out.stderr:
