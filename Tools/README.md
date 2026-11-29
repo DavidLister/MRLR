@@ -63,7 +63,7 @@ output (`--json`, CSV) to stdout.
   Linear: from the entry value, reaching the target at edge end. S-curve:
   entry + (target − entry)(6u⁵ − 15u⁴ + 10u³), u = t/T (C2, no overshoot).
 - Optional lineage (`parents`, edge `origin`, `notes`) and opaque `vendor` data are omitted when empty and
-  excluded from the content fingerprint (`align.fingerprint`).
+  excluded from the content fingerprint (`codec.fingerprint`).
 - Library: `splice` (steps as copyable units with their origin: `steps`, `take`, `modify`, `build`,
   `entry_changes`), `lint`, `lower`, `export_smi`.
 - v0 recipes are linear chains: `edges[k]` runs `nodes[k] → nodes[k+1]`.

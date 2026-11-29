@@ -17,9 +17,9 @@ import dataclasses
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
-from .align import fingerprint
+from .codec import fingerprint
 from .model import (RAMP_PROFILES, Duration, Edge, EdgeOrigin, Node, Parent, Provenance, Recipe,
-                    Setpoint, frozen_map)
+                    Setpoint, frozen_map, step_labels)  # step_labels: re-exported
 
 
 @dataclass(frozen=True)
@@ -31,16 +31,6 @@ class Step:
     origin: EdgeOrigin | None = None
     notes: tuple[str, ...] = ()
     vendor: str | None = None
-
-
-def step_labels(r: Recipe) -> list[str]:
-    """The label in force on each edge (node k's label opens edge k)."""
-    out, current = [], ""
-    for k in range(len(r.edges)):
-        if r.nodes[k].labels:
-            current = r.nodes[k].labels[0]
-        out.append(current)
-    return out
 
 
 def steps(r: Recipe, *, stamp_origin: bool = True) -> tuple[Step, ...]:
@@ -124,7 +114,7 @@ def build(name: str, template: Recipe, initial: Mapping[str, Setpoint], new_step
         raise ValueError("no steps")
     ids = [c.id for c in template.channels]
     for k, st in enumerate(new_steps):
-        if list(st.target) != ids and set(st.target) != set(ids):
+        if set(st.target) != set(ids):
             raise ValueError("step %d covers other channels than the template" % (k + 1))
     width = max(2, len(str(len(new_steps))))
     node_ids = ["n%0*d" % (width, k) for k in range(len(new_steps) + 1)]

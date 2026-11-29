@@ -21,12 +21,10 @@ Confidence is the agreement fraction and the check counts, not a probability.
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
-from .codec import recipe_to_obj
+from .codec import fingerprint  # re-exported (it moved to codec)
 from .model import PROFILE_S_CURVE, RAMP_PROFILES, Recipe, edge_profile, frozen_map
 from .timeline import s_curve
 from .runlog import RunLog, Segment, pattern_fraction
@@ -116,18 +114,6 @@ class RealizedRecipe:
     completed: bool
     score: float | None                # weighted agreement fraction
     warnings: tuple[str, ...] = ()
-
-
-def fingerprint(recipe: Recipe) -> str:
-    """Content hash of what a run can reveal: the recipe minus its name and provenance."""
-    obj = recipe_to_obj(recipe)
-    # Lineage and vendor passthrough say where a recipe came from, not what it commands.
-    for key in ("name", "provenance", "parents", "vendor"):
-        obj.pop(key, None)
-    for e in obj["edges"]:
-        for key in ("origin", "notes", "vendor"):
-            e.pop(key, None)
-    return hashlib.sha256(json.dumps(obj, sort_keys=True).encode()).hexdigest()
 
 
 def _within(x: float, target: float, abs_: float, rel: float) -> bool:

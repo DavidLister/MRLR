@@ -18,7 +18,7 @@ import json
 from collections.abc import Mapping, Sequence
 
 from .convert_smi import LABEL_CHANNEL, apply_state_labels
-from .model import PROFILE_LINEAR, PROFILE_STEP, Recipe
+from .model import PROFILE_LINEAR, PROFILE_STEP, Recipe, step_labels
 from .smi import SCALE_FACTOR, SmiChannel, SmiChannelDef, SmiRecipe, format_rcp
 
 
@@ -37,15 +37,6 @@ def _code(cd: SmiChannelDef, state: str, where: str) -> int:
     if state not in cd.states:
         raise ExportError("%s: %s: state %r is not one of %s" % (where, cd.name, state, cd.states))
     return cd.states.index(state)
-
-
-def _labels(r: Recipe) -> list[str]:
-    out, current = [], ""
-    for k in range(len(r.edges)):
-        if r.nodes[k].labels:
-            current = r.nodes[k].labels[0]
-        out.append(current)
-    return out
 
 
 def recipe_to_smi(r: Recipe, defs: tuple[SmiChannelDef, ...], *, tick_s: float,
@@ -80,7 +71,7 @@ def recipe_to_smi(r: Recipe, defs: tuple[SmiChannelDef, ...], *, tick_s: float,
             raise ExportError("%s: profile(s) the tool cannot run: %s (lower the recipe first)" % (e.id, bad))
 
     raws = [json.loads(e.vendor).get("raw", {}) if e.vendor else {} for e in r.edges]
-    labels = _labels(r)
+    labels = step_labels(r)
     channels_by_id = {c.id: c for c in r.channels}
     out = []
     for pos in range(n_channels):

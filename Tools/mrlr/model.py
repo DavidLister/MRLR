@@ -171,3 +171,13 @@ class Recipe:
 
 def edge_profile(edge: Edge, channel_id: str) -> str:
     return edge.profiles.get(channel_id, PROFILE_STEP)
+
+
+def step_labels(r: Recipe) -> list[str]:
+    """The nominal-step label in force on each edge (node k's first label opens edge k; "" before any)."""
+    out, current = [], ""
+    for k in range(len(r.edges)):
+        if r.nodes[k].labels:
+            current = r.nodes[k].labels[0]
+        out.append(current)
+    return out

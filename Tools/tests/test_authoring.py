@@ -6,7 +6,7 @@ import struct
 import unittest
 
 from mrlr import codec, export_smi, lint, lower, smi, splice, validate
-from mrlr.align import fingerprint
+from mrlr.codec import fingerprint
 from mrlr.convert_smi import smi_to_recipe
 from mrlr.timeline import expect, s_curve, sample_analog
 

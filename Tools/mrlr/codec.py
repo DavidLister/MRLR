@@ -9,6 +9,7 @@ Encoding is canonical: same recipe -> same text, so files diff cleanly.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 
@@ -97,6 +98,18 @@ def recipe_to_obj(r: Recipe) -> dict:
     if r.vendor is not None:
         obj["vendor"] = _vendor_obj(r.vendor)
     return obj
+
+
+def fingerprint(recipe: Recipe) -> str:
+    """Content hash of what a run can reveal: the recipe minus its name and provenance."""
+    obj = recipe_to_obj(recipe)
+    # Lineage and vendor passthrough say where a recipe came from, not what it commands.
+    for key in ("name", "provenance", "parents", "vendor"):
+        obj.pop(key, None)
+    for e in obj["edges"]:
+        for key in ("origin", "notes", "vendor"):
+            e.pop(key, None)
+    return hashlib.sha256(json.dumps(obj, sort_keys=True).encode()).hexdigest()
 
 
 def dumps(r: Recipe) -> str:
