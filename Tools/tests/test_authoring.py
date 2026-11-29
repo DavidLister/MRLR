@@ -53,19 +53,19 @@ def cfg_bytes() -> bytes:
     return out
 
 
-def rcp_text() -> str:
+def rcp_text(raw=RAW) -> str:
     def row(v):
         return " " + "  ".join(str(x) for x in v) + " "
     lines = [row((len(TICKS), len(CHANNELS))), row(TICKS), row((0,))]
     for name, *_ in CHANNELS:
-        sp, rp, code = RAW[name]
+        sp, rp, code = raw[name]
         lines.append((" %d" % BLOCKS[name]).ljust(14) + "False")
         lines += [row(sp), row(rp), row(code)]
     return "\r\n".join(lines) + "\r\n"
 
 
-def load(**kw):
-    return smi_to_recipe(smi.parse_rcp(rcp_text()), smi.parse_cfg(cfg_bytes()), name="syn", source_name="syn.rcp",
+def load(raw=RAW, **kw):
+    return smi_to_recipe(smi.parse_rcp(rcp_text(raw)), smi.parse_cfg(cfg_bytes()), name="syn", source_name="syn.rcp",
                          tick_s=TICK, **kw)
 
 
@@ -111,6 +111,15 @@ class LosslessSmi(unittest.TestCase):
         self.assertTrue(all(n.setpoints["MFC_OFF"].value == 20.0 for n in r.nodes))
         defs = smi.parse_cfg(cfg_bytes())   # the file's numbers come back from the vendor data
         self.assertEqual(export_smi.recipe_to_rcp_text(r, defs, tick_s=TICK), rcp_text())
+
+    def test_off_canvas_setpoints_round_trip(self):
+        # block id 0 with numbers in the file: the graph holds them, but export writes block-0 setpoints from vendor
+        # data, so a lossless import must keep them there too (with and without off_canvas_at_idle)
+        raw = {**RAW, "MFC_OFF": ((500, 500, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0))}
+        defs = smi.parse_cfg(cfg_bytes())
+        for kw in ({}, {"off_canvas_at_idle": True, "idle": {"MFC_OFF": 20.0}}):
+            r = codec.loads(codec.dumps(load(raw, keep_vendor=True, **kw)))
+            self.assertEqual(export_smi.recipe_to_rcp_text(r, defs, tick_s=TICK), rcp_text(raw))
 
     def test_default_import_unchanged(self):
         self.assertIsNone(load().vendor)

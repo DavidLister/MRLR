@@ -13,7 +13,8 @@ ticks * tick_s -> seconds (Spec 01 §3 clock model).
 Lossless option (``keep_vendor``): what the graph cannot hold -- block ids and
 enable flags, the loop count, and per step every raw field no channel
 represents (sensor channels, state codes of channels whose states the CFG
-does not name, the setpoints of state-only channels) -- goes into the
+does not name, the setpoints of state-only channels and of off-canvas analog
+channels, which export_smi always writes from vendor data) -- goes into the
 recipe's and edges' opaque ``vendor`` data, so export_smi can rebuild the
 file byte for byte. ``state_labels`` names the states of channels the CFG
 leaves unnamed (a tool profile's knowledge, not the CFG's), which makes them
@@ -130,7 +131,9 @@ def smi_to_recipe(recipe: SmiRecipe, defs: tuple[SmiChannelDef, ...], *,
             return None
         raw = {}
         for ch, cd in pairs:
-            sp_u, rp_u, code_u = _unrepresented(cd, cd.name in at_idle)
+            # an off-canvas analog channel's file numbers are written back from vendor data (export_smi), so keep
+            # them whether or not the graph holds its idle value instead
+            sp_u, rp_u, code_u = _unrepresented(cd, cd.name in at_idle or ch.block_id == 0)
             fields = [ch.setpoints[step] if sp_u else None, ch.ramp_flags[step] if rp_u else None,
                       ch.state_codes[step] if code_u else None]
             if any(f not in (None, 0) for f in fields):
