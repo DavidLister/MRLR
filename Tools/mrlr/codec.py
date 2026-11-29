@@ -40,8 +40,11 @@ def _vendor_obj(text: str):
 
 
 def canonical_vendor(obj) -> str:
-    """Opaque vendor data -> the canonical JSON text stored in the model."""
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    """Opaque vendor data (a JSON object) -> the canonical JSON text stored in the model. Raises ValueError for
+    anything else, or a non-finite number inside it."""
+    if not isinstance(obj, dict):
+        raise ValueError("vendor data must be a JSON object, got %s" % type(obj).__name__)
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
 def _edge_obj(e: Edge) -> dict:
@@ -148,6 +151,13 @@ def _strs(v, path: str) -> tuple[str, ...]:
     return tuple(_str(x, "%s[%d]" % (path, i)) for i, x in enumerate(_list(v, path)))
 
 
+def _vendor(v, path: str) -> str:
+    try:
+        return canonical_vendor(v)
+    except ValueError as exc:
+        raise FormatError("%s: %s" % (path, exc)) from None
+
+
 def _setpoint(obj, path: str) -> Setpoint:
     o = _keys(obj, path, (), ("value", "state"))
     return Setpoint(
@@ -224,7 +234,7 @@ def recipe_from_obj(obj) -> Recipe:
                 (k, _str(v, "%s.profiles.%s" % (path, k))) for k, v in prof.items()),
             origin=origin,
             notes=_strs(e.get("notes", []), path + ".notes"),
-            vendor=canonical_vendor(e["vendor"]) if "vendor" in e else None))
+            vendor=_vendor(e["vendor"], path + ".vendor") if "vendor" in e else None))
 
     layers = []
     for i, ly in enumerate(_list(o.get("layers", []), "$.layers")):
@@ -259,7 +269,7 @@ def recipe_from_obj(obj) -> Recipe:
     return Recipe(name=_str(o["name"], "$.name"), channels=tuple(channels),
                   nodes=tuple(nodes), edges=tuple(edges), layers=tuple(layers),
                   provenance=provenance, parents=tuple(parents),
-                  vendor=canonical_vendor(o["vendor"]) if "vendor" in o else None)
+                  vendor=_vendor(o["vendor"], "$.vendor") if "vendor" in o else None)
 
 
 def loads(text: str) -> Recipe:

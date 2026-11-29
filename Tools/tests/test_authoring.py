@@ -121,6 +121,15 @@ class LosslessSmi(unittest.TestCase):
             r = codec.loads(codec.dumps(load(raw, keep_vendor=True, **kw)))
             self.assertEqual(export_smi.recipe_to_rcp_text(r, defs, tick_s=TICK), rcp_text(raw))
 
+    def test_vendor_must_be_an_object(self):
+        obj = codec.recipe_to_obj(load(keep_vendor=True))
+        for where in ("recipe", "edge"):
+            for bad in ([1, 2], "x", 3, {"x": float("nan")}):
+                o = codec.recipe_to_obj(codec.recipe_from_obj(obj))
+                (o if where == "recipe" else o["edges"][0])["vendor"] = bad
+                with self.assertRaises(codec.FormatError):
+                    codec.recipe_from_obj(o)
+
     def test_default_import_unchanged(self):
         self.assertIsNone(load().vendor)
         self.assertTrue(all(e.vendor is None for e in load().edges))
