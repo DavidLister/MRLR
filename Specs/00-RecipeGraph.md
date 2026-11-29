@@ -317,6 +317,7 @@ Fundamental operations are pure projections:
 
 ```
 compile : RecipeGraph                             -> CanonicalGraph
+lower   : RecipeGraph, capabilities               -> RecipeGraph, report   # onto what a tool runs; losses reported
 expect  : CanonicalGraph, SystemDefinition        -> ExpectedTimeline
 align   : RunLog, CanonicalGraph, SystemDefinition -> RealizedRecipe   # use case 1: validation = residuals
 extract : ReflectanceSet, RealizedRecipe          -> GrowthRecord      # use cases 2, 3   (external)
