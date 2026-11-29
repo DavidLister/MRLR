@@ -13,7 +13,10 @@ python3 -m unittest            # tests (synthetic data; local/ data if present)
 
 | Command      | Does                                                              |
 |--------------|-------------------------------------------------------------------|
-| `import-smi` | SMI IPBuilder `.rcp` + `IPBUILDER.CFG` → recipe JSON              |
+| `import-smi` | SMI IPBuilder `.rcp` + `IPBUILDER.CFG` → recipe JSON (`--lossless`: keep what the graph cannot hold; `--state-labels`, `--off-canvas-idle`) |
+| `export-smi` | recipe JSON → `.rcp` (Step/Linear, T1 only; byte for byte for a lossless import) |
+| `lint`       | transient checks: Step jumps, ramps while re-routing, many switches at once |
+| `lower`      | best-effort rewrite to what a tool runs (S-curve → one linear ramp), with a report |
 | `validate`   | structural checks (`--strict`: warnings fail; `--json`)           |
 | `show`       | summary, provenance, edge-by-edge changes (`--json`)              |
 | `channels`   | channel list with units and states (`--json`)                     |
@@ -45,8 +48,10 @@ output (`--json`, CSV) to stdout.
   "provenance": {source_format, source_name, tool_tick_s, assumptions[]},
   "channels": [{id, kind, unit, unit_provenance, analog, states[]}],
   "nodes":    [{id, labels[], setpoints: {CHANNEL: {value?, state?}}}],
-  "edges":    [{id, from, to, terminate: {duration_s}, profiles: {CHANNEL: "linear"}}],
-  "layers":   [{id, contributions: [{node, sign}], target: {thickness_nm, material} | null}] }
+  "edges":    [{id, from, to, terminate: {duration_s}, profiles: {CHANNEL: "linear" | "s_curve"},
+                origin?: {recipe, fingerprint, edge}, notes?: [str], vendor?: {...}}],
+  "layers":   [{id, contributions: [{node, sign}], target: {thickness_nm, material} | null}],
+  "parents"?: [{recipe, fingerprint, role}], "vendor"?: {...} }
 ```
 
 - Times in physical seconds; analog values in the channel's `unit`.
@@ -55,7 +60,12 @@ output (`--json`, CSV) to stdout.
 - Node k is the state on arrival after edge k-1; node 0 is the idle state.
   To change what edge k drives a channel to, edit node k+1.
 - Edge profiles list only non-Step channels. Step: jump at edge start.
-  Linear: from the entry value, reaching the target at edge end.
+  Linear: from the entry value, reaching the target at edge end. S-curve:
+  entry + (target − entry)(6u⁵ − 15u⁴ + 10u³), u = t/T (C2, no overshoot).
+- Optional lineage (`parents`, edge `origin`, `notes`) and opaque `vendor` data are omitted when empty and
+  excluded from the content fingerprint (`align.fingerprint`).
+- Library: `splice` (steps as copyable units with their origin: `steps`, `take`, `modify`, `build`,
+  `entry_changes`), `lint`, `lower`, `export_smi`.
 - v0 recipes are linear chains: `edges[k]` runs `nodes[k] → nodes[k+1]`.
 - Decoding is strict: unknown keys are errors.
 
@@ -95,7 +105,7 @@ python3 -m mrlr match run.json a.json b.json c.json --system sys.json --json
   epoch boundaries or missing conditions (Brainstorming 03).
 
 Not yet supported (Spec 00): `Carried` values, T2–T4 terminations, loops,
-fork/join, `achieved` predicates, export back to vendor formats.
+fork/join, `achieved` predicates, integral terminations (open question §10).
 
 ## Layout
 

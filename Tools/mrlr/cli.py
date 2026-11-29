@@ -20,7 +20,7 @@ import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from . import __version__, codec, edit, system as msystem, validate
+from . import __version__, codec, edit, export_smi, lint, lower, system as msystem, validate
 from .align import Tolerances, align as align_run, match as match_run, to_obj
 from .runlog import runlog_from_obj, runlog_to_obj
 from .convert_smi import smi_to_recipe
@@ -121,9 +121,16 @@ def cmd_import_smi(args, inputs) -> Outcome:
     idle = {k: _float(v, "--idle") for k, v in (_kv(t, "--idle") for t in args.idle)}
     base = os.path.basename(args.rcp) if args.rcp != STDIO else ""
     name = args.name or (os.path.splitext(base)[0] if base else "recipe")
+    labels = None
+    if args.state_labels:
+        try:
+            labels = {k: tuple(v) for k, v in json.loads(_text(inputs, args.state_labels)).items()}
+        except (ValueError, AttributeError) as exc:
+            raise UsageError("--state-labels: expected a JSON object {channel: [state, ...]}: %s" % exc) from None
     try:
         r = smi_to_recipe(rec, defs, name=name, source_name=base,
-                          tick_s=args.tick_s, idle=idle)
+                          tick_s=args.tick_s, idle=idle, state_labels=labels,
+                          off_canvas_at_idle=args.off_canvas_idle, keep_vendor=args.lossless)
     except ValueError as exc:
         raise UsageError(str(exc)) from None
     issues = validate.check(r)
@@ -226,6 +233,50 @@ def impure_cmd_import_smi_log(args) -> Outcome:
     return out
 
 
+def cmd_export_smi(args, inputs) -> Outcome:
+    r = _load(inputs, args.file)
+    try:
+        defs = parse_cfg(inputs[args.cfg])
+    except (ValueError, IndexError) as exc:
+        raise UsageError("SMI parse error: %s" % exc) from None
+    blocks = None
+    if args.blocks_from:
+        tmpl = _load(inputs, args.blocks_from)
+        vb = export_smi.recipe_vendor(tmpl).get("blocks")
+        if not vb:
+            raise UsageError("%s has no SMI block data (import it with --lossless)" % args.blocks_from)
+        blocks = [(b[2], b[3]) for b in vb]
+    try:
+        text = export_smi.recipe_to_rcp_text(r, defs, tick_s=args.tick_s, blocks=blocks)
+    except (export_smi.ExportError, ValueError) as exc:
+        return Outcome(EXIT_FAIL, stderr="mrlr: export-smi: %s\n" % exc)
+    return _output(text, args)
+
+
+def cmd_lint(args, inputs) -> Outcome:
+    r = _load(inputs, args.file)
+    found = lint.check(r, channels=args.channel or None, jump_abs=args.jump_abs, jump_rel=args.jump_rel,
+                       include_first=args.include_first)
+    if args.json:
+        return Outcome(EXIT_FAIL if any(f.level == lint.WARNING for f in found) else EXIT_OK,
+                       stdout=_json([f.__dict__ for f in found]))
+    lines = ["%s step %d (%s): %s: %s" % (f.level, f.step, f.edge, f.kind, f.message) for f in found]
+    lines.append("%d finding(s)" % len(found))
+    return Outcome(EXIT_FAIL if any(f.level == lint.WARNING for f in found) else EXIT_OK,
+                   stdout="\n".join(lines) + "\n")
+
+
+def cmd_lower(args, inputs) -> Outcome:
+    r = _load(inputs, args.file)
+    try:
+        low, changes = lower.lower(r, profiles=args.profiles.split(","))
+    except ValueError as exc:
+        return Outcome(EXIT_FAIL, stderr="mrlr: lower: %s\n" % exc)
+    report = "".join("mrlr: lowered step %d (%s): %s\n" % (c.step, c.edge, c.message) for c in changes)
+    out = _output(codec.dumps(low), args)
+    return Outcome(EXIT_OK, stdout=out.stdout, stderr=report, writes=out.writes)
+
+
 def cmd_validate(args, inputs) -> Outcome:
     results = {}
     failed = False
@@ -271,7 +322,7 @@ def _change_text(ch: dict) -> str:
     if ch["field"] == "state":
         return "%s %s->%s" % (ch["channel"], ch["from"], ch["to"])
     unit = " " + ch["unit"] if ch["unit"] else ""
-    ramp = " ramp" if ch["profile"] == "linear" else ""
+    ramp = {"linear": " ramp", "s_curve": " s-curve"}.get(ch["profile"], "")
     return "%s %s->%s%s%s" % (ch["channel"], _num(ch["from"]), _num(ch["to"]),
                               unit, ramp)
 
@@ -520,8 +571,42 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--idle", action="append", default=[], metavar="CHANNEL=VALUE",
                    help="pre-run analog value (channel unit); default 0; repeatable")
     s.add_argument("--name", help="recipe name (default: file stem)")
+    s.add_argument("--lossless", action="store_true",
+                   help="keep block ids and every raw field the graph cannot hold (opaque vendor data), so "
+                        "export-smi rebuilds the file byte for byte")
+    s.add_argument("--state-labels", metavar="FILE",
+                   help="JSON {channel: [state, ...]} naming states the CFG leaves unnamed (a tool profile's)")
+    s.add_argument("--off-canvas-idle", action="store_true",
+                   help="channels with block id 0 (not on the tool's canvas) take their --idle values")
     out_opts(s, in_place=False)
-    s.set_defaults(func=cmd_import_smi, inputs=lambda a: [a.rcp, a.cfg])
+    s.set_defaults(func=cmd_import_smi,
+                   inputs=lambda a: [a.rcp, a.cfg] + ([a.state_labels] if a.state_labels else []))
+
+    s = sub.add_parser("export-smi", help="write a recipe as an SMI IPBuilder .rcp (Step/Linear, T1 only)")
+    s.add_argument("file", metavar="FILE")
+    s.add_argument("--cfg", required=True, help="the tool's IPBUILDER.CFG")
+    s.add_argument("--tick-s", type=float, default=SMI_TICK_S, help="seconds per tool tick (default %(default)s)")
+    s.add_argument("--blocks-from", metavar="RECIPE",
+                   help="take block ids from this (lossless-imported) recipe instead of FILE's own")
+    out_opts(s, in_place=False)
+    s.set_defaults(func=cmd_export_smi,
+                   inputs=lambda a: [a.file, a.cfg] + ([a.blocks_from] if a.blocks_from else []))
+
+    s = sub.add_parser("lint", help="transient checks: jumps, ramps while re-routing, many switches (exit 1 on a warning)")
+    s.add_argument("file", metavar="FILE")
+    s.add_argument("--channel", action="append", default=[], help="check only these channels (repeatable)")
+    s.add_argument("--jump-abs", type=float, default=0.0, help="ignore jumps up to this size (channel unit)")
+    s.add_argument("--jump-rel", type=float, default=0.0, help="ignore jumps up to this fraction of the entry value")
+    s.add_argument("--include-first", action="store_true",
+                   help="also check step 1 against node 0 (the pre-run state; meaningful only with real idle values)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_lint, inputs=lambda a: [a.file])
+
+    s = sub.add_parser("lower", help="best-effort rewrite to what a tool can run (S-curve -> one linear ramp)")
+    s.add_argument("file", metavar="FILE")
+    s.add_argument("--profiles", default="step,linear", help="profiles the tool runs (default %(default)s)")
+    out_opts(s, in_place=False)
+    s.set_defaults(func=cmd_lower, inputs=lambda a: [a.file])
 
     s = sub.add_parser("validate", help="check recipe files")
     s.add_argument("files", nargs="+", metavar="FILE")
@@ -571,7 +656,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--duration", action=_OpAction, const="duration",
                    metavar="EDGE=SECONDS", help="edge duration (s)")
     s.add_argument("--profile", action=_OpAction, const="profile",
-                   metavar="EDGE:CHANNEL=step|linear", help="transition profile")
+                   metavar="EDGE:CHANNEL=step|linear|s_curve", help="transition profile")
     s.add_argument("--labels", action=_OpAction, const="labels",
                    metavar="NODE=L1,L2", help="nominal-step labels (empty clears)")
     s.add_argument("--name", action=_OpAction, const="name", metavar="NAME",

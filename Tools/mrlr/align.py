@@ -27,7 +27,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 from .codec import recipe_to_obj
-from .model import PROFILE_LINEAR, Recipe, edge_profile, frozen_map
+from .model import PROFILE_S_CURVE, RAMP_PROFILES, Recipe, edge_profile, frozen_map
+from .timeline import s_curve
 from .runlog import RunLog, Segment, pattern_fraction
 from .system import SystemView
 
@@ -120,8 +121,12 @@ class RealizedRecipe:
 def fingerprint(recipe: Recipe) -> str:
     """Content hash of what a run can reveal: the recipe minus its name and provenance."""
     obj = recipe_to_obj(recipe)
-    obj.pop("name", None)
-    obj.pop("provenance", None)
+    # Lineage and vendor passthrough say where a recipe came from, not what it commands.
+    for key in ("name", "provenance", "parents", "vendor"):
+        obj.pop(key, None)
+    for e in obj["edges"]:
+        for key in ("origin", "notes", "vendor"):
+            e.pop(key, None)
     return hashlib.sha256(json.dumps(obj, sort_keys=True).encode()).hexdigest()
 
 
@@ -259,7 +264,7 @@ def align(log: RunLog, recipe: Recipe, view: SystemView, tol: Tolerances = Toler
                 allseg = sorted(runs + pauses, key=lambda x: x.seq)
                 entry = runs[0].echo[b.column_key].first * b.scale
                 exit_ = allseg[-1].echo[b.column_key].last * b.scale
-                linear = edge_profile(e, c.id) == PROFILE_LINEAR
+                linear = edge_profile(e, c.id) in RAMP_PROFILES   # an S-curve also ends at its target
                 tgt = target
                 if linear and k == last and expected_s > 0 and run_s < expected_s:
                     # the log ends inside this ramp: compare with where the ramp should be by now. The first logged
@@ -268,6 +273,8 @@ def align(log: RunLog, recipe: Recipe, view: SystemView, tol: Tolerances = Toler
                     slope = (exit_ - entry) / (n_run - 1) if n_run > 1 else 0.0
                     start = entry - slope
                     frac = min(1.0, run_s / expected_s)
+                    if edge_profile(e, c.id) == PROFILE_S_CURVE:
+                        frac = s_curve(frac)      # where an S-curve is by now (the start estimate is linear: approx.)
                     tgt = start + (target - start) * frac
                 realized = exit_ if linear else st.mode * b.scale
                 ok = _within(realized, tgt, tol.analog_abs, tol.analog_rel)

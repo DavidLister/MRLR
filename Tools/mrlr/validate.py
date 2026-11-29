@@ -10,7 +10,7 @@ import math
 from collections import Counter
 from dataclasses import dataclass
 
-from .model import (PROFILE_LINEAR, PROFILES, UNIT_PROVENANCES, Recipe)
+from .model import (PROFILES, RAMP_PROFILES, UNIT_PROVENANCES, Recipe)
 
 ERROR = "error"
 WARNING = "warning"
@@ -100,8 +100,8 @@ def check(r: Recipe) -> tuple[Issue, ...]:
             if prof not in PROFILES:
                 err(w, "%s: unknown profile %r (one of %s)"
                     % (cid, prof, ", ".join(PROFILES)))
-            elif prof == PROFILE_LINEAR and d == 0:
-                err(w, "%s: linear profile on a zero-duration edge" % cid)
+            elif prof in RAMP_PROFILES and d == 0:
+                err(w, "%s: %s profile on a zero-duration edge" % (cid, prof))
 
     # v0 topology: a linear chain in file order.
     if not r.nodes:

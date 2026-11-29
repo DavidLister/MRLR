@@ -9,12 +9,26 @@ the state on arrival at step k, and edge k is step k.
 
 Conversions: raw setpoints / SCALE_FACTOR -> engineering units; durations
 ticks * tick_s -> seconds (Spec 01 §3 clock model).
+
+Lossless option (``keep_vendor``): what the graph cannot hold -- block ids and
+enable flags, the loop count, and per step every raw field no channel
+represents (sensor channels, state codes of channels whose states the CFG
+does not name, the setpoints of state-only channels) -- goes into the
+recipe's and edges' opaque ``vendor`` data, so export_smi can rebuild the
+file byte for byte. ``state_labels`` names the states of channels the CFG
+leaves unnamed (a tool profile's knowledge, not the CFG's), which makes them
+state channels. ``off_canvas_at_idle``: a channel with block id 0 is not on
+IPBuilder's canvas and the tool holds it at idle; with idle values given, its
+analog setpoints become those (the file's numbers are kept in vendor data).
 """
 
 from __future__ import annotations
 
+import dataclasses
+
 from collections.abc import Mapping
 
+from .codec import canonical_vendor
 from .model import (PROFILE_LINEAR, Channel, Duration, Edge, Node, Provenance,
                     Recipe, Setpoint, frozen_map)
 from .smi import LABEL_CHANNEL, SCALE_FACTOR, SmiChannelDef, SmiRecipe
@@ -22,9 +36,41 @@ from .smi import LABEL_CHANNEL, SCALE_FACTOR, SmiChannelDef, SmiRecipe
 SOURCE_FORMAT = "smi-ipbuilder"
 
 
+def apply_state_labels(defs: tuple[SmiChannelDef, ...],
+                       state_labels: Mapping[str, tuple[str, ...]] | None) -> tuple[SmiChannelDef, ...]:
+    """CFG defs with state names added for channels the CFG leaves unnamed (refuses to rename named states)."""
+    if not state_labels:
+        return defs
+    by_name = {cd.name: cd for cd in defs}
+    unknown = sorted(set(state_labels) - set(by_name))
+    if unknown:
+        raise ValueError("state labels for unknown channel(s): %s" % ", ".join(unknown))
+    out = []
+    for cd in defs:
+        labels = state_labels.get(cd.name)
+        if labels is None:
+            out.append(cd)
+            continue
+        if cd.states:
+            raise ValueError("%s: the CFG already names its states %s" % (cd.name, cd.states))
+        out.append(dataclasses.replace(cd, states=tuple(labels)))
+    return tuple(out)
+
+
+def _unrepresented(cd: SmiChannelDef, analog_from_vendor: bool) -> tuple[bool, bool, bool]:
+    """Which of (setpoint, ramp flag, state code) of this channel the graph does not hold."""
+    if cd.name == LABEL_CHANNEL:
+        return True, True, False
+    analog = cd.ramp_no is not None
+    return (not analog or analog_from_vendor), (not analog), (not cd.states)
+
+
 def smi_to_recipe(recipe: SmiRecipe, defs: tuple[SmiChannelDef, ...], *,
                   name: str, source_name: str, tick_s: float,
-                  idle: Mapping[str, float] | None = None) -> Recipe:
+                  idle: Mapping[str, float] | None = None,
+                  state_labels: Mapping[str, tuple[str, ...]] | None = None,
+                  off_canvas_at_idle: bool = False,
+                  keep_vendor: bool = False) -> Recipe:
     """Convert a parsed .rcp with its CFG channel definitions.
 
     ``idle`` maps channel name -> pre-run analog value (engineering units);
@@ -38,7 +84,14 @@ def smi_to_recipe(recipe: SmiRecipe, defs: tuple[SmiChannelDef, ...], *,
     if len(defs) < recipe.n_channels:
         raise ValueError("CFG defines %d channels but recipe has %d"
                          % (len(defs), recipe.n_channels))
+    defs = apply_state_labels(defs, state_labels)
     idle = dict(idle or {})
+    off_canvas = {cd.name for ch, cd in zip(recipe.channels, defs) if ch.block_id == 0}
+    at_idle = {n for n in off_canvas if off_canvas_at_idle and
+               next(cd for cd in defs if cd.name == n).ramp_no is not None}
+    missing_idle = sorted(at_idle - set(idle))
+    if missing_idle:
+        raise ValueError("off_canvas_at_idle needs idle values for: %s" % ", ".join(missing_idle))
 
     pairs = tuple(zip(recipe.channels, defs))
     label_pair = next(((ch, cd) for ch, cd in pairs if cd.name == LABEL_CHANNEL),
@@ -67,10 +120,22 @@ def smi_to_recipe(recipe: SmiRecipe, defs: tuple[SmiChannelDef, ...], *,
         return frozen_map(
             (cd.name, Setpoint(
                 value=(None if cd.ramp_no is None else
-                       float(idle.get(cd.name, 0.0)) if analog_from_idle else
+                       float(idle.get(cd.name, 0.0)) if analog_from_idle or cd.name in at_idle else
                        ch.setpoints[step] / SCALE_FACTOR),
                 state=state_text(cd, ch.state_codes[step]) if cd.states else None))
             for ch, cd in cmd)
+
+    def edge_vendor(step: int) -> str | None:
+        if not keep_vendor:
+            return None
+        raw = {}
+        for ch, cd in pairs:
+            sp_u, rp_u, code_u = _unrepresented(cd, cd.name in at_idle)
+            fields = [ch.setpoints[step] if sp_u else None, ch.ramp_flags[step] if rp_u else None,
+                      ch.state_codes[step] if code_u else None]
+            if any(f not in (None, 0) for f in fields):
+                raw[cd.name] = fields
+        return canonical_vendor({"raw": raw})
 
     def label(step: int) -> str:
         if label_pair is None or step >= recipe.n_steps:
@@ -97,7 +162,8 @@ def smi_to_recipe(recipe: SmiRecipe, defs: tuple[SmiChannelDef, ...], *,
              terminate=Duration(round(recipe.durations_ticks[k] * tick_s, 6)),
              profiles=frozen_map(
                  (cd.name, PROFILE_LINEAR) for ch, cd in cmd
-                 if cd.ramp_no is not None and ch.ramp_flags[k] == 1))
+                 if cd.ramp_no is not None and ch.ramp_flags[k] == 1),
+             vendor=edge_vendor(k))
         for k in range(n))
 
     analog_ids = [cd.name for _, cd in cmd if cd.ramp_no is not None]
@@ -116,8 +182,21 @@ def smi_to_recipe(recipe: SmiRecipe, defs: tuple[SmiChannelDef, ...], *,
     if recipe.loops:
         assumptions.append("recipe loop count %d ignored (not yet supported)"
                            % recipe.loops)
+    if at_idle:
+        assumptions.append("%d off-canvas analog channel(s) (block id 0) set to their idle values: %s"
+                           % (len(at_idle), ", ".join(sorted(at_idle))))
+    if state_labels:
+        assumptions.append("state names supplied for channel(s) the CFG leaves unnamed: %s"
+                           % ", ".join(sorted(state_labels)))
+    vendor = None
+    if keep_vendor:
+        vendor = canonical_vendor({
+            "format": SOURCE_FORMAT, "loops": recipe.loops, "n_channels": recipe.n_channels,
+            "blocks": [[k, cd.name, ch.block_id, ch.enabled] for k, (ch, cd) in enumerate(pairs)],
+            "state_labels": {k: list(v) for k, v in sorted((state_labels or {}).items())}})
 
     return Recipe(
         name=name, channels=channels, nodes=tuple(nodes), edges=edges, layers=(),
         provenance=Provenance(source_format=SOURCE_FORMAT, source_name=source_name,
-                              tool_tick_s=tick_s, assumptions=tuple(assumptions)))
+                              tool_tick_s=tick_s, assumptions=tuple(assumptions)),
+        vendor=vendor)

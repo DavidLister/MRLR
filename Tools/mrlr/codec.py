@@ -12,9 +12,9 @@ from __future__ import annotations
 import json
 import math
 
-from .model import (FORMAT, FORMAT_VERSION, Channel, Duration, Edge, Layer,
-                    LayerTarget, Node, Provenance, Recipe, Setpoint,
-                    frozen_map)
+from .model import (FORMAT, FORMAT_VERSION, Channel, Duration, Edge, EdgeOrigin,
+                    Layer, LayerTarget, Node, Parent, Provenance, Recipe,
+                    Setpoint, frozen_map)
 
 
 class FormatError(ValueError):
@@ -35,8 +35,32 @@ def _setpoint_obj(sp: Setpoint) -> dict:
     return out
 
 
+def _vendor_obj(text: str):
+    return json.loads(text)
+
+
+def canonical_vendor(obj) -> str:
+    """Opaque vendor data -> the canonical JSON text stored in the model."""
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _edge_obj(e: Edge) -> dict:
+    out = {"id": e.id, "from": e.from_node, "to": e.to_node,
+           "terminate": {"duration_s": e.terminate.seconds},
+           "profiles": dict(e.profiles)}
+    # Optional keys only when set, so recipes without lineage encode exactly as before.
+    if e.origin is not None:
+        out["origin"] = {"recipe": e.origin.recipe, "fingerprint": e.origin.fingerprint,
+                         "edge": e.origin.edge}
+    if e.notes:
+        out["notes"] = list(e.notes)
+    if e.vendor is not None:
+        out["vendor"] = _vendor_obj(e.vendor)
+    return out
+
+
 def recipe_to_obj(r: Recipe) -> dict:
-    return {
+    obj = {
         "format": FORMAT,
         "version": FORMAT_VERSION,
         "name": r.name,
@@ -55,11 +79,7 @@ def recipe_to_obj(r: Recipe) -> dict:
             {"id": n.id, "labels": list(n.labels),
              "setpoints": {k: _setpoint_obj(v) for k, v in n.setpoints.items()}}
             for n in r.nodes],
-        "edges": [
-            {"id": e.id, "from": e.from_node, "to": e.to_node,
-             "terminate": {"duration_s": e.terminate.seconds},
-             "profiles": dict(e.profiles)}
-            for e in r.edges],
+        "edges": [_edge_obj(e) for e in r.edges],
         "layers": [
             {"id": ly.id,
              "contributions": [{"node": n, "sign": s} for n, s in ly.contributions],
@@ -68,6 +88,12 @@ def recipe_to_obj(r: Recipe) -> dict:
                          "material": ly.target.material})}
             for ly in r.layers],
     }
+    if r.parents:
+        obj["parents"] = [{"recipe": p.recipe, "fingerprint": p.fingerprint, "role": p.role}
+                          for p in r.parents]
+    if r.vendor is not None:
+        obj["vendor"] = _vendor_obj(r.vendor)
+    return obj
 
 
 def dumps(r: Recipe) -> str:
@@ -131,7 +157,7 @@ def _setpoint(obj, path: str) -> Setpoint:
 
 def recipe_from_obj(obj) -> Recipe:
     o = _keys(obj, "$", ("format", "version", "name", "channels", "nodes",
-                         "edges"), ("provenance", "layers"))
+                         "edges"), ("provenance", "layers", "parents", "vendor"))
     if o["format"] != FORMAT:
         raise FormatError("$.format: expected %r, got %r" % (FORMAT, o["format"]))
     if o["version"] != FORMAT_VERSION:
@@ -177,7 +203,14 @@ def recipe_from_obj(obj) -> Recipe:
     edges = []
     for i, e in enumerate(_list(o["edges"], "$.edges")):
         path = "$.edges[%d]" % i
-        e = _keys(e, path, ("id", "from", "to", "terminate"), ("profiles",))
+        e = _keys(e, path, ("id", "from", "to", "terminate"),
+                  ("profiles", "origin", "notes", "vendor"))
+        origin = None
+        if "origin" in e:
+            og = _keys(e["origin"], path + ".origin", ("recipe", "edge"), ("fingerprint",))
+            origin = EdgeOrigin(recipe=_str(og["recipe"], path + ".origin.recipe"),
+                                fingerprint=_str(og.get("fingerprint", ""), path + ".origin.fingerprint"),
+                                edge=_str(og["edge"], path + ".origin.edge"))
         t = _keys(e["terminate"], path + ".terminate", ("duration_s",))
         prof = e.get("profiles", {})
         if not isinstance(prof, dict):
@@ -188,7 +221,10 @@ def recipe_from_obj(obj) -> Recipe:
             to_node=_str(e["to"], path + ".to"),
             terminate=Duration(_num(t["duration_s"], path + ".terminate.duration_s")),
             profiles=frozen_map(
-                (k, _str(v, "%s.profiles.%s" % (path, k))) for k, v in prof.items())))
+                (k, _str(v, "%s.profiles.%s" % (path, k))) for k, v in prof.items()),
+            origin=origin,
+            notes=_strs(e.get("notes", []), path + ".notes"),
+            vendor=canonical_vendor(e["vendor"]) if "vendor" in e else None))
 
     layers = []
     for i, ly in enumerate(_list(o.get("layers", []), "$.layers")):
@@ -212,9 +248,18 @@ def recipe_from_obj(obj) -> Recipe:
         layers.append(Layer(id=_str(ly["id"], path + ".id"),
                             contributions=tuple(contribs), target=target))
 
+    parents = []
+    for i, pa in enumerate(_list(o.get("parents", []), "$.parents")):
+        path = "$.parents[%d]" % i
+        pa = _keys(pa, path, ("recipe",), ("fingerprint", "role"))
+        parents.append(Parent(recipe=_str(pa["recipe"], path + ".recipe"),
+                              fingerprint=_str(pa.get("fingerprint", ""), path + ".fingerprint"),
+                              role=_str(pa.get("role", ""), path + ".role")))
+
     return Recipe(name=_str(o["name"], "$.name"), channels=tuple(channels),
                   nodes=tuple(nodes), edges=tuple(edges), layers=tuple(layers),
-                  provenance=provenance)
+                  provenance=provenance, parents=tuple(parents),
+                  vendor=canonical_vendor(o["vendor"]) if "vendor" in o else None)
 
 
 def loads(text: str) -> Recipe:

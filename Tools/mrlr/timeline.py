@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from .model import PROFILE_LINEAR, Recipe, Setpoint, edge_profile, frozen_map
+from .model import PROFILE_S_CURVE, RAMP_PROFILES, Recipe, Setpoint, edge_profile, frozen_map
 from .validate import errors, check
 
 
@@ -23,12 +23,23 @@ class Span:
     label: str                 # nominal step active during the edge
 
 
+def s_curve(u: float) -> float:
+    """The S-curve profile's shape (Spec 00 §3): 6u^5 - 15u^4 + 10u^3 on [0, 1]. Value, slope and curvature
+    match a hold at both ends (s(0) = 0, s(1) = 1, s' = s'' = 0 there), so the setpoint is C2 and never
+    overshoots."""
+    return u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
+
+
 @dataclass(frozen=True)
 class AnalogTrace:
-    """Piecewise linear; a repeated time is a jump (later value wins)."""
+    """Piecewise linear or S-curve; a repeated time is a jump (later value wins).
+
+    ``shapes[j]`` is the segment from times_s[j] to times_s[j + 1]: "linear" or "s_curve". Empty means all
+    linear (traces built before S-curves existed)."""
 
     times_s: tuple[float, ...]
     values: tuple[float, ...]  # channel unit
+    shapes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -72,18 +83,23 @@ def expect(r: Recipe) -> Timeline:
             continue
         times = [0.0]
         values = [r.nodes[0].setpoints[c.id].value]
+        shapes: list[str] = []
         for k, e in enumerate(r.edges):
             target = r.nodes[k + 1].setpoints[c.id].value
-            if edge_profile(e, c.id) == PROFILE_LINEAR:
+            profile = edge_profile(e, c.id)
+            if profile in RAMP_PROFILES:
                 times.append(starts[k + 1])
                 values.append(target)
+                shapes.append("s_curve" if profile == PROFILE_S_CURVE else "linear")
             else:
                 if target != values[-1]:
                     times.append(starts[k])
                     values.append(target)
+                    shapes.append("linear")      # zero-length segment: the jump
                 times.append(starts[k + 1])
                 values.append(target)
-        analog[c.id] = AnalogTrace(tuple(times), tuple(values))
+                shapes.append("linear")
+        analog[c.id] = AnalogTrace(tuple(times), tuple(values), tuple(shapes))
 
     states = {}
     for c in r.channels:
@@ -124,7 +140,10 @@ def sample_analog(tr: AnalogTrace, t: float) -> float:
         return tr.values[j]
     t0, t1 = tr.times_s[j], tr.times_s[j + 1]
     v0, v1 = tr.values[j], tr.values[j + 1]
-    return v0 + (v1 - v0) * (t - t0) / (t1 - t0)
+    u = (t - t0) / (t1 - t0)
+    if tr.shapes and tr.shapes[j] == PROFILE_S_CURVE:
+        u = s_curve(u)
+    return v0 + (v1 - v0) * u
 
 
 def sample_state(tr: StateTrace, t: float) -> str:

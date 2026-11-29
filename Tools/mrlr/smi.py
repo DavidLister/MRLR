@@ -122,6 +122,30 @@ def parse_rcp(text: str) -> SmiRecipe:
 
 
 
+_ENABLE_COL = 14  # the True/False flag starts at this column on a channel's first line
+
+
+def format_rcp(recipe: SmiRecipe) -> str:
+    """SmiRecipe -> .rcp text in IPBuilder's layout (CRLF; numeric rows are " " + "  ".join(values) + " ";
+    a channel line pads " <block id>" to column 14, then True/False). Inverse of parse_rcp for files in
+    that layout (checked byte for byte against real recipes by SMI_Recipe_Format's tests)."""
+    def row(values) -> str:
+        return " " + "  ".join(str(v) for v in values) + " "
+
+    if len(recipe.durations_ticks) != recipe.n_steps or len(recipe.channels) != recipe.n_channels:
+        raise ValueError("recipe counts are inconsistent")
+    lines = [row((recipe.n_steps, recipe.n_channels)), row(recipe.durations_ticks), row((recipe.loops,))]
+    for ch in recipe.channels:
+        for arr in (ch.setpoints, ch.ramp_flags, ch.state_codes):
+            if len(arr) != recipe.n_steps:
+                raise ValueError("a channel has %d values for %d steps" % (len(arr), recipe.n_steps))
+        lines.append((" " + str(ch.block_id)).ljust(_ENABLE_COL) + ("True" if ch.enabled else "False"))
+        lines.append(row(ch.setpoints))
+        lines.append(row(ch.ramp_flags))
+        lines.append(row(ch.state_codes))
+    return "\r\n".join(lines) + "\r\n"
+
+
 # --------------------------------------------------------------------------- #
 # IPBUILDER.CFG channel/state definition
 # --------------------------------------------------------------------------- #

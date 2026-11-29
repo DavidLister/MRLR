@@ -115,11 +115,22 @@ Edge:
   recipe.
 - **TransitionProfile** is a parameterized function family: the setpoint
   trajectory s(t) from the entry value to the target over the edge. Defined
-  now: `Step` (jump at edge start, hold) and `Linear(rate: unit/s)`. The
-  family is open by construction — `SCurve(rate, accel)` (acceleration-limited
-  moves to suppress transients, as in motor control) and `ToolNative(params)`
-  are anticipated extensions, not structural changes. R follows S through the
-  tool dynamics; the recipe never specifies R trajectories.
+  now: `Step` (jump at edge start, hold), `Linear(rate: unit/s)` and `SCurve`.
+  The family is open by construction — an acceleration-limited
+  `SCurve(rate, accel)` and `ToolNative(params)` are anticipated extensions,
+  not structural changes. R follows S through the tool dynamics; the recipe
+  never specifies R trajectories.
+- **`SCurve`** (format name `s_curve`): with entry value a, target b, edge
+  duration T and u = t/T, s(t) = a + (b − a)(6u⁵ − 15u⁴ + 10u³). Value, slope
+  and curvature match a hold at both ends, so a chain of holds and S-curves is
+  C2 (continuous curvature) and never overshoots a or b. The setpoint pauses
+  at every node (zero rate there), so consecutive S-curve edges are not one
+  continuous sweep. It is the reference semantics for simulation (`expect`). A
+  tool that cannot run it gets a **lowered** recipe (§8): one `Linear` edge
+  with the same entry, target and duration, never a staircase of small ramps;
+  the largest deviation is 0.147 |b − a|, at u = 0.24 and 0.76. A host system
+  that executes S-curves natively runs the edge as specified.
+  *(Added 2026-11-27, branch recipe-authoring.)*
 - **The graph is continuous-time, in physical seconds.** Every duration,
   rate and timeout is in SI seconds. A vendor's recipe time unit is converted
   at import through the tool's clock model (Spec 01 §3): SMI recipe
@@ -284,6 +295,24 @@ of the rows (command-echo and readback statistics, and a histogram of discrete-o
 an AND of outputs). A first row holding the previous run's state is flagged, not dropped. *(Added 2026-11-27 on
 branch align-v0, from linking ~800 runs of one tool; Tools `runlog.py`.)*
 
+**Lineage** (optional, never part of a recipe's content fingerprint): a recipe lists the `parents` it was
+derived from (`{recipe, fingerprint, role}`), and each edge may carry an `origin` — the edge it was copied from
+(`{recipe, fingerprint, edge}`; an authored edge has an empty `edge`) — and `notes` saying why it differs from
+that origin. Recipes are usually built from earlier ones (a family tree); lineage lets a tool show the tree,
+diff an edge against its origin, and pull an older edge forward knowing where it came from. *(Added
+2026-11-27.)*
+
+**Vendor passthrough** (optional, opaque, never part of the fingerprint): a recipe and each edge may carry
+`vendor` data, a JSON object only the vendor converter reads. It holds what a vendor file has and the graph
+does not (SMI: block ids, enable flags, raw fields of channels the graph does not represent), so a recipe
+imported losslessly converts back byte for byte. Other tools copy it with the edge or drop it; they never
+interpret it.
+
+**Lowering** (`lower : RecipeGraph, capabilities -> RecipeGraph, report`) is the best-effort projection onto what
+a tool can execute: each construct the tool lacks is rewritten into the nearest one it has (now: `SCurve` →
+`Linear`), and every rewrite is reported with its approximation error, so the recipe's intent survives and the
+loss is visible. Vendor writers accept only lowered recipes. *(Added 2026-11-27.)*
+
 Fundamental operations are pure projections:
 
 ```
@@ -404,6 +433,15 @@ Cases chosen to break the model above. Each names what it stresses.
     only protection.
 
 ## 10. Open questions
+
+- **Integral terminations and back-scheduling** (from a grower, 2026-11-27): "vent the MO for N total moles
+  ahead of growth, and at the right time". Two parts: (1) a termination on an integral, ∫ q(t) dt ≥ N, where q is
+  a channel or a quantity a SystemDefinition derives (moles of precursor from a carrier flow and a bubbler
+  model) — a T2 on an integral predicate, or its own kind?; (2) scheduling an edge relative to a later one (end
+  the vent exactly when growth starts, so the vent starts at t_growth − N/q). (2) is not expressible in a linear
+  chain of T1 edges without solving for the start; it suggests either a solver at `compile` (backward from the
+  anchor) or a fork whose branch ends at a Join with the growth edge. Lowering for a T1-only tool computes fixed
+  durations from the SystemDefinition and reports the assumption.
 
 - Quantity representation before the unit spec exists: (value, unit) pairs
   assumed; canonical unit system still deferred. Interim: units carry a
